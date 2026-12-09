@@ -41,13 +41,13 @@ CREATE TABLE iam_domain (
 	CONSTRAINT iam_domain_status_fk FOREIGN KEY (status_id) REFERENCES iam_status (id)
 );
 
--- block: iam_domain_mechanism
--- create-if-missing: SELECT domain_id, mechanism FROM iam_domain_mechanism WHERE 1 = 0
-CREATE TABLE iam_domain_mechanism (
+-- block: iam_domain_auth_mechanism
+-- create-if-missing: SELECT domain_id, mechanism FROM iam_domain_auth_mechanism WHERE 1 = 0
+CREATE TABLE iam_domain_auth_mechanism (
 	domain_id VARCHAR(36) NOT NULL,
 	mechanism VARCHAR(64) NOT NULL,
-	CONSTRAINT iam_domain_mechanism_pk PRIMARY KEY (domain_id, mechanism),
-	CONSTRAINT iam_domain_mechanism_domain_fk FOREIGN KEY (domain_id) REFERENCES iam_domain (id)
+	CONSTRAINT iam_domain_auth_mechanism_pk PRIMARY KEY (domain_id, mechanism),
+	CONSTRAINT iam_domain_auth_mechanism_domain_fk FOREIGN KEY (domain_id) REFERENCES iam_domain (id)
 );
 
 -- block: iam_entity
