@@ -51,8 +51,8 @@ CREATE TABLE iam_domain_auth_mechanism (
 );
 
 -- block: iam_entity
--- create-if-missing: SELECT id, domain_id, kind, name, name_key, active_key, status_id, primary_group_id FROM iam_entity WHERE 1 = 0
--- The foreign key from primary_group_id to iam_membership is added by the block iam_membership.
+-- create-if-missing: SELECT id, domain_id, kind, name, name_key, active_key, status_id FROM iam_entity WHERE 1 = 0
+-- A user's primary group is a row of iam_attribute named primary_group, not a column here (decision 48).
 CREATE TABLE iam_entity (
 	id VARCHAR(36) NOT NULL,
 	domain_id VARCHAR(36) NOT NULL,
@@ -61,15 +61,13 @@ CREATE TABLE iam_entity (
 	name_key VARCHAR(255) NOT NULL,
 	active_key VARCHAR(255) DEFAULT NULL,
 	status_id INTEGER NOT NULL,
-	primary_group_id VARCHAR(36) DEFAULT NULL,
 	CONSTRAINT iam_entity_pk PRIMARY KEY (id),
 	CONSTRAINT iam_entity_id_kind_uq UNIQUE (id, kind),
 	CONSTRAINT iam_entity_domain_id_kind_uq UNIQUE (domain_id, id, kind),
 	CONSTRAINT iam_entity_active_uq UNIQUE (domain_id, active_key),
 	CONSTRAINT iam_entity_domain_fk FOREIGN KEY (domain_id) REFERENCES iam_domain (id),
 	CONSTRAINT iam_entity_status_fk FOREIGN KEY (status_id) REFERENCES iam_status (id),
-	CONSTRAINT iam_entity_kind_ck CHECK (kind IN ('user', 'group')),
-	CONSTRAINT iam_entity_primary_ck CHECK (primary_group_id IS NULL OR kind = 'user')
+	CONSTRAINT iam_entity_kind_ck CHECK (kind IN ('user', 'group'))
 );
 CREATE INDEX iam_entity_name_idx ON iam_entity (domain_id, name_key);
 CREATE INDEX iam_entity_kind_idx ON iam_entity (domain_id, kind);
@@ -91,7 +89,6 @@ CREATE TABLE iam_membership (
 	CONSTRAINT iam_membership_group_ck CHECK (group_kind = 'group')
 );
 CREATE INDEX iam_membership_group_idx ON iam_membership (domain_id, group_id);
-ALTER TABLE iam_entity ADD CONSTRAINT iam_entity_primary_fk FOREIGN KEY (domain_id, id, primary_group_id) REFERENCES iam_membership (domain_id, user_id, group_id);
 
 -- block: iam_attribute
 -- create-if-missing: SELECT entity_id, name, attribute_value FROM iam_attribute WHERE 1 = 0
@@ -144,10 +141,10 @@ CREATE TABLE iam_schema_version (
 );
 
 -- block: iam_active_entity
--- create-if-missing: SELECT id, domain_id, kind, name, name_key, status_id, primary_group_id FROM iam_active_entity WHERE 1 = 0
+-- create-if-missing: SELECT id, domain_id, kind, name, name_key, status_id FROM iam_active_entity WHERE 1 = 0
 -- The one view every registry lookup goes through (decision 34): the entity and its domain must both be active.
 CREATE VIEW iam_active_entity AS
-SELECT e.id, e.domain_id, e.kind, e.name, e.name_key, e.status_id, e.primary_group_id
+SELECT e.id, e.domain_id, e.kind, e.name, e.name_key, e.status_id
 FROM iam_entity e
 JOIN iam_domain d ON d.id = e.domain_id
 JOIN iam_status es ON es.id = e.status_id
