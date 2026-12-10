@@ -43,7 +43,7 @@ import us.bringardner.parley.iam.domain.Status;
 import us.bringardner.parley.jdbc.schema.InstallReport;
 
 /**
- * The iam2 registry kept in a relational database (read side). Open it once at startup with
+ * The iam2 registry kept in a relational database. Open it once at startup with
  * {@link #open(DataSource, boolean)}: it creates what is missing (or only checks), then lists the
  * active domains, so an unusable database stops the application then and not at the first
  * login (iam2 decisions 35 to 38).
@@ -51,6 +51,11 @@ import us.bringardner.parley.jdbc.schema.InstallReport;
 public final class JdbcDomainRegistry implements DomainRegistry {
 
 	private static final System.Logger LOG = System.getLogger(JdbcDomainRegistry.class.getName());
+
+	/** The iterations of a new password value unless the registry is given another count (as the file registry uses for SCRAM). */
+	public static final int DEFAULT_SCRAM_ITERATIONS = ScramPassword.DEFAULT_ITERATIONS;
+	/** The fewest iterations allowed for a new password value (RFC 7677 section 4). */
+	public static final int MIN_SCRAM_ITERATIONS = ScramPassword.DEFAULT_ITERATIONS;
 
 	private final Db db;
 
@@ -60,7 +65,21 @@ public final class JdbcDomainRegistry implements DomainRegistry {
 	 * @param dataSource where the tables are; a connection is taken for each piece of work
 	 */
 	public JdbcDomainRegistry(DataSource dataSource) {
-		this.db = new Db(Objects.requireNonNull(dataSource, "dataSource"));
+		this(dataSource, DEFAULT_SCRAM_ITERATIONS);
+	}
+
+	/**
+	 * @param dataSource where the tables are; a connection is taken for each piece of work
+	 * @param scramIterations the iterations of each new password value: more is slower to guess and
+	 *            slower for every login; a value already stored keeps its own count. At least
+	 *            {@link #MIN_SCRAM_ITERATIONS}
+	 * @throws IllegalArgumentException when scramIterations is too small
+	 */
+	public JdbcDomainRegistry(DataSource dataSource, int scramIterations) {
+		if (scramIterations < MIN_SCRAM_ITERATIONS) {
+			throw new IllegalArgumentException("A password value needs at least " + MIN_SCRAM_ITERATIONS + " iterations");
+		}
+		this.db = new Db(Objects.requireNonNull(dataSource, "dataSource"), scramIterations);
 	}
 
 	/**
@@ -72,7 +91,18 @@ public final class JdbcDomainRegistry implements DomainRegistry {
 	 */
 	public static JdbcDomainRegistry open(DataSource dataSource, boolean upgradeSchema)
 			throws UserRegistryUnavailableException {
-		JdbcDomainRegistry registry = new JdbcDomainRegistry(dataSource);
+		return open(dataSource, upgradeSchema, DEFAULT_SCRAM_ITERATIONS);
+	}
+
+	/**
+	 * As {@link #open(DataSource, boolean)}, with the iterations of each new password value.
+	 *
+	 * @param scramIterations at least {@link #MIN_SCRAM_ITERATIONS}
+	 * @throws IllegalArgumentException when scramIterations is too small
+	 */
+	public static JdbcDomainRegistry open(DataSource dataSource, boolean upgradeSchema, int scramIterations)
+			throws UserRegistryUnavailableException {
+		JdbcDomainRegistry registry = new JdbcDomainRegistry(dataSource, scramIterations);
 		registry.db.read(con -> {
 			try {
 				InstallReport report = IamSchema.install(con, upgradeSchema);

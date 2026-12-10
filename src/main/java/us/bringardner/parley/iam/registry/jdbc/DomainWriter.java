@@ -49,7 +49,7 @@ import us.bringardner.parley.iam.domain.DomainChanges.Step;
  * <li>set enabled: status active or inactive</li>
  * <li>attributes, memberships and grants: their own tables; a primary_group attribute names a group the
  * user is in and stores the group's id, and leaving that group removes it (decision 48)</li>
- * <li>password: replaces the user's one scram-sha-256 credential (decision 63)</li>
+ * <li>password: replaces the user's one scram-sha-256 credential, made with the registry's iteration count (decision 63)</li>
  * </ul>
  */
 final class DomainWriter {
@@ -269,7 +269,7 @@ final class DomainWriter {
 	}
 
 	private void setPassword(Connection con, Row user, char[] password) throws SQLException {
-		String value = ScramPassword.create(password).format();
+		String value = ScramPassword.create(password, db.getScramIterations()).format();
 		removePassword(con, user);
 		try (PreparedStatement ps = con.prepareStatement(
 				"INSERT INTO iam_credential (id, user_id, credential_type, credential_value, created) VALUES (?, ?, ?, ?, ?)")) {

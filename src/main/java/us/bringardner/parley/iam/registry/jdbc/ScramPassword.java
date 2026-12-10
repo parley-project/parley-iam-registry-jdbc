@@ -55,9 +55,14 @@ final class ScramPassword {
 
 	/** @return the credentials for a password, with a new random salt and {@link #DEFAULT_ITERATIONS}; the caller clears the password */
 	static ScramCredentials create(char[] password) {
+		return create(password, DEFAULT_ITERATIONS);
+	}
+
+	/** @return the credentials for a password, with a new random salt and this many iterations */
+	static ScramCredentials create(char[] password, int iterations) {
 		byte[] salt = new byte[SALT_BYTES];
 		RANDOM.nextBytes(salt);
-		return derive(password, salt, DEFAULT_ITERATIONS);
+		return derive(password, salt, iterations);
 	}
 
 	/** @return the credentials for a password with this salt and iteration count */

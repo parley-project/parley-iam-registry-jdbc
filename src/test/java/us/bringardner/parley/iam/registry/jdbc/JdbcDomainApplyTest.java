@@ -75,6 +75,7 @@ class JdbcDomainApplyTest {
 	private final boolean external = System.getProperty("parley.iam.test.url") != null;
 	private final AtomicReference<Boolean> broken = new AtomicReference<>(Boolean.FALSE);
 	private Connection con;
+	private TestDataSource dataSource;
 	private JdbcDomainRegistry registry;
 	private Domain domain;
 
@@ -154,7 +155,8 @@ class JdbcDomainApplyTest {
 		if (external) {
 			dropEverything();
 		}
-		registry = JdbcDomainRegistry.open(new TestDataSource(url, user, password), true);
+		dataSource = new TestDataSource(url, user, password);
+		registry = JdbcDomainRegistry.open(dataSource, true);
 		update("INSERT INTO iam_domain (id, name, active_key, status_id) VALUES ('d1', 'Example.com', 'example.com', 1)");
 		update("INSERT INTO iam_domain_auth_mechanism (domain_id, mechanism) VALUES ('d1', 'plain')");
 		update("INSERT INTO iam_domain_auth_mechanism (domain_id, mechanism) VALUES ('d1', 'scram-sha-256')");
@@ -381,6 +383,33 @@ class JdbcDomainApplyTest {
 		apply(new DomainChanges().removePassword("alice"));
 		assertEquals(0, count("SELECT COUNT(*) FROM iam_credential"));
 		assertEquals(Outcome.REFUSED, login("alice", "second").getOutcome());
+	}
+
+	@Test
+	void aNewPasswordValueHasTheRegistrysIterationCountAndAnOldOneKeepsItsOwn() throws Exception {
+		apply(new DomainChanges().setPassword("alice", "first".toCharArray()));
+		assertTrue(text("SELECT credential_value FROM iam_credential").startsWith("4096:"), "the default is 4096");
+		JdbcDomainRegistry strong = JdbcDomainRegistry.open(dataSource, true, 8192);
+		Domain d = strong.findDomain("example.com").get();
+		DomainChanges changes = new DomainChanges().createUser("bob").setPassword("bob", "bobpw".toCharArray());
+		try {
+			d.apply(changes);
+		} finally {
+			changes.clear();
+		}
+		assertTrue(text("SELECT c.credential_value FROM iam_credential c JOIN iam_entity e ON e.id = c.user_id WHERE e.name_key = 'bob'")
+				.startsWith("8192:"));
+		assertEquals(Outcome.AUTHENTICATED, d.authenticate(new PasswordCredential("bob", "bobpw".toCharArray(), REQUESTER)).getOutcome());
+		assertEquals(Outcome.AUTHENTICATED, d.authenticate(new PasswordCredential("alice", "first".toCharArray(), REQUESTER)).getOutcome(),
+				"a value made with the old count still works");
+	}
+
+	@Test
+	void tooFewIterationsAreRefused() throws Exception {
+		assertThrows(IllegalArgumentException.class, () -> new JdbcDomainRegistry(dataSource, 4095));
+		assertThrows(IllegalArgumentException.class, () -> JdbcDomainRegistry.open(dataSource, true, 1000));
+		assertEquals(4096, JdbcDomainRegistry.MIN_SCRAM_ITERATIONS);
+		assertEquals(4096, JdbcDomainRegistry.DEFAULT_SCRAM_ITERATIONS);
 	}
 
 	@Test

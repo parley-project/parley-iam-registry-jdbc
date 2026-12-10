@@ -52,8 +52,16 @@ final class Db {
 	private final DataSource dataSource;
 	private final Map<Integer, Status> statuses = new ConcurrentHashMap<>();
 
-	Db(DataSource dataSource) {
+	private final int scramIterations;
+
+	Db(DataSource dataSource, int scramIterations) {
 		this.dataSource = dataSource;
+		this.scramIterations = scramIterations;
+	}
+
+	/** @return the iterations of each new password value */
+	int getScramIterations() {
+		return scramIterations;
 	}
 
 	/** @return the lower-case key a name is looked up by */
