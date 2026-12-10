@@ -56,6 +56,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import us.bringardner.parley.iam.Requester;
+import us.bringardner.parley.iam.ScramCredentials;
 import us.bringardner.parley.iam.StoredCredentialType;
 import us.bringardner.parley.iam.UserRegistryUnavailableException;
 import us.bringardner.parley.iam.credential.CertificateCredential;
@@ -425,6 +426,24 @@ class JdbcDomainRegistryTest {
 				new ProofCredential("alice", StoredCredentialType.SSH_PUBLIC_KEYS, stored -> false, REQUESTER)).getOutcome());
 		assertEquals(Outcome.REFUSED, domain.authenticate(
 				new ProofCredential("alice", StoredCredentialType.SCRAM_SHA_256, stored -> true, REQUESTER)).getOutcome());
+	}
+
+	@Test
+	void aScramValueReachesTheCheckAsScramCredentials() throws Exception {
+		ScramCredentials scram = new ScramCredentials(new byte[] { 1, 2, 3, 4 }, 4096, new byte[] { 5, 6, 7 }, new byte[] { 8, 9, 10 });
+		credential("s0", "u1", "scram-sha-256", "not a scram value", null, null);
+		credential("s1", "u1", "scram-sha-256", scram.format(), null, null);
+		List<Object> seen = new java.util.ArrayList<>();
+		ProofCredential offered = new ProofCredential("alice", StoredCredentialType.SCRAM_SHA_256, stored -> {
+			seen.add(stored.getValue());
+			return stored.getValue() instanceof ScramCredentials
+					&& ((ScramCredentials) stored.getValue()).format().equals(scram.format());
+		}, REQUESTER);
+		LoginResult result = domain.authenticate(offered);
+		assertEquals(Outcome.AUTHENTICATED, result.getOutcome());
+		assertEquals("scram-sha-256", result.getMethod());
+		assertEquals(1, seen.size(), "the row that is not in the SCRAM format is skipped");
+		assertTrue(seen.get(0) instanceof ScramCredentials);
 	}
 
 	@Test

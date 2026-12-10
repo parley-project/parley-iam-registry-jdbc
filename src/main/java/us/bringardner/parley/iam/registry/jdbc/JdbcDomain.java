@@ -38,6 +38,7 @@ import java.util.Set;
 import java.util.TreeSet;
 
 import us.bringardner.parley.iam.Credential;
+import us.bringardner.parley.iam.ScramCredentials;
 import us.bringardner.parley.iam.StoredCredential;
 import us.bringardner.parley.iam.StoredCredentialType;
 import us.bringardner.parley.iam.UserRegistryUnavailableException;
@@ -60,8 +61,9 @@ import us.bringardner.parley.iam.domain.User;
  * iam_domain_auth_mechanism for them:
  * <ul>
  * <li>{@code password}: a {@link PasswordHash} value; mechanism {@code plain}</li>
- * <li>{@code scram-sha-256}: SCRAM credentials as text; mechanism {@code scram-sha-256}</li>
- * <li>{@code ssh-public-keys}: one row for each key; mechanism {@code publickey}</li>
+ * <li>{@code scram-sha-256}: {@link ScramCredentials#format()} text, handed to the protocol's check
+ * as a {@link ScramCredentials}, as the file registry does; mechanism {@code scram-sha-256}</li>
+ * <li>{@code ssh-public-keys}: one row for each key, handed to the check as text; mechanism {@code publickey}</li>
  * <li>{@code token}: lookup_key is {@link LookupKeys#token(String)}; mechanism {@code token}</li>
  * <li>{@code certificate}: lookup_key is {@link LookupKeys#certificate}; mechanism {@code certificate}</li>
  * </ul>
@@ -323,8 +325,15 @@ final class JdbcDomain implements Domain {
 			return LoginResult.refused("unknown user");
 		}
 		for (String stored : found.values) {
+			Object value = stored;
+			if (StoredCredentialType.SCRAM_SHA_256.equals(type)) {
+				value = ScramCredentials.parse(stored);
+				if (value == null) {
+					continue; // not in the SCRAM format; another row may be
+				}
+			}
 			try {
-				if (credential.getVerifier().verify(new StoredCredential(type, stored))) {
+				if (credential.getVerifier().verify(new StoredCredential(type, value))) {
 					String mechanism = mechanismFor(type);
 					return LoginResult.authenticated((User) found.user, mechanism != null ? mechanism : type.getName());
 				}
