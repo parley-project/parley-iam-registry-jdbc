@@ -296,16 +296,20 @@ final class JdbcDomain implements Domain {
 		});
 	}
 
+	/** Checked when there is nothing to check a password against, so an unknown user takes as long to refuse as a known one. */
+	private static final ScramCredentials NOTHING_TO_CHECK = ScramPassword.create("not a real password".toCharArray());
+
 	private LoginResult password(PasswordCredential credential) throws UserRegistryUnavailableException {
 		if (credential.getUser() == null) {
 			return LoginResult.refused("no user name");
 		}
 		Found found = findWithCredentials(credential.getUser(), SCRAM);
-		if (found == null) {
-			return LoginResult.refused("unknown user");
-		}
 		char[] password = credential.getPassword();
 		try {
+			if (found == null || found.values.isEmpty()) {
+				ScramPassword.verify(password, NOTHING_TO_CHECK);
+				return LoginResult.refused(found == null ? "unknown user" : "no password");
+			}
 			for (String stored : found.values) {
 				if (ScramPassword.verify(password, ScramCredentials.parse(stored))) {
 					return LoginResult.authenticated((User) found.user, "password");
@@ -315,6 +319,33 @@ final class JdbcDomain implements Domain {
 			java.util.Arrays.fill(password, '\0');
 		}
 		return LoginResult.refused("wrong password");
+	}
+
+	/**
+	 * For a proof run by the framework (the old login flow): the user's stored secret of this type, or
+	 * null when the user is unknown or has none. A SCRAM value is handed over as a ScramCredentials, as
+	 * the file registry does; for any other type the first stored value is handed over as text.
+	 */
+	StoredCredential findStored(String userName, StoredCredentialType type) throws UserRegistryUnavailableException {
+		if (userName == null || type == null || (!StoredCredentialType.SCRAM_SHA_256.equals(type)
+				&& !StoredCredentialType.SSH_PUBLIC_KEYS.equals(type))) {
+			return null;
+		}
+		Found found = findWithCredentials(userName, type.getName());
+		if (found == null) {
+			return null;
+		}
+		for (String stored : found.values) {
+			if (StoredCredentialType.SCRAM_SHA_256.equals(type)) {
+				ScramCredentials credentials = ScramCredentials.parse(stored);
+				if (credentials != null) {
+					return new StoredCredential(type, credentials);
+				}
+			} else {
+				return new StoredCredential(type, stored);
+			}
+		}
+		return null;
 	}
 
 	private LoginResult proof(ProofCredential credential) throws UserRegistryUnavailableException {

@@ -118,6 +118,11 @@ public final class JdbcDomainRegistry implements DomainRegistry {
 		return registry;
 	}
 
+	/** @return the database access this registry's domains and {@link JdbcUserRegistry} share */
+	Db db() {
+		return db;
+	}
+
 	@Override
 	public List<Domain> getDomains() throws UserRegistryUnavailableException {
 		return db.read(con -> {
