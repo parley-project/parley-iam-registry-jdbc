@@ -24,6 +24,7 @@
  */
 package us.bringardner.parley.iam.registry.jdbc;
 
+import java.io.IOException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -36,6 +37,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import us.bringardner.parley.core.BaseObject;
+import us.bringardner.parley.files.credentials.CredentialRequest;
+import us.bringardner.parley.files.credentials.Credentials;
+import us.bringardner.parley.files.jdbcfile.pool.ConnectionPool;
+import us.bringardner.parley.files.jdbcfile.pool.ConnectionPools;
 import us.bringardner.parley.iam.AuthenticationResult;
 import us.bringardner.parley.iam.AuthorizationResult;
 import us.bringardner.parley.iam.Credential;
@@ -80,12 +86,36 @@ import us.bringardner.parley.iam.principal.BasicParleyPrincipal;
  * Passwords that come in are copied by the change set and wiped by it; the callers' arrays are
  * wiped here too.
  */
-public final class JdbcUserRegistry implements UserRegistry {
+public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 
 	private static final String ACTIVE = "active";
 
-	private final Db db;
-	private final JdbcDomain domain;
+	/** The setting that names the database (a JDBC URL), as the JDBC file system's {@code url} */
+	public static final String PROPERTY_URL = "url";
+	/** The setting that names the database user */
+	public static final String PROPERTY_USER = "user";
+	/** The setting that holds the database password, or a reference to it such as {@code @keychain:...} */
+	public static final String PROPERTY_PASSWORD = "password";
+	/** The setting that names the connection pool: parley (the default), hikari or dbcp2 */
+	public static final String PROPERTY_POOL = "pool";
+	/** The setting that says "false" to leave an older schema as it is (the default makes or upgrades the tables) */
+	public static final String PROPERTY_UPGRADE_SCHEMA = "upgradeSchema";
+	/** The setting that names the domain whose users this registry serves */
+	public static final String PROPERTY_DOMAIN = "domain";
+	/** How long {@link #initialize(String)} waits for the pool to start */
+	public static final long DEFAULT_POOL_START_MS = 10_000L;
+
+	private Db db;
+	private JdbcDomain domain;
+	/** What {@link #initialize(String)} opened, for {@link #close()}; null when the registry was given its database */
+	private String[] ownedPool;
+
+	/**
+	 * A registry to be started with {@link #initialize(String)}, which reads its database from the settings.
+	 * It can't be used before that.
+	 */
+	public JdbcUserRegistry() {
+	}
 
 	/**
 	 * @param registry the database registry
@@ -98,6 +128,74 @@ public final class JdbcUserRegistry implements UserRegistry {
 				.orElseThrow(() -> new IllegalArgumentException("There is no domain named " + domainName));
 		this.db = registry.db();
 		this.domain = (JdbcDomain) found;
+	}
+
+	private String setting(String name) {
+		String v = getProperty(propertyName(name));
+		if (v == null || v.trim().isEmpty()) {
+			v = getProperty(DEFAULT_PROPERTY_PREFIX + "." + name);
+		}
+		return v == null || v.trim().isEmpty() ? null : v.trim();
+	}
+
+	/**
+	 * Open the database the settings name, through a pool of parley-files-jdbc, and serve the domain they name. Each
+	 * setting is looked up as {@code <propertyPrefix>.<name>}, then as {@code parley.iam.registry.<name>}. They are
+	 * the JDBC file system's own: {@value #PROPERTY_URL} (required), {@value #PROPERTY_USER}, {@value #PROPERTY_PASSWORD}
+	 * (a reference such as {@code @keychain:...} is resolved), {@value #PROPERTY_POOL}, {@value #PROPERTY_UPGRADE_SCHEMA},
+	 * and {@value #PROPERTY_DOMAIN} (required).
+	 *
+	 * @throws IOException if a required setting is missing, the password can't be resolved, the pool or the database
+	 *         can't be opened (a {@link UserRegistryUnavailableException}), or there is no such domain
+	 */
+	@Override
+	public synchronized void initialize(String propertyPrefix) throws IOException {
+		if (db != null) {
+			throw new IllegalStateException("Already initialized");
+		}
+		setPropertyPrefix(propertyPrefix == null || propertyPrefix.isEmpty() ? DEFAULT_PROPERTY_PREFIX : propertyPrefix);
+		String url = setting(PROPERTY_URL);
+		if (url == null) {
+			throw new IOException("Can't find the database: set " + propertyName(PROPERTY_URL) + " or " + DEFAULT_PROPERTY_PREFIX + "." + PROPERTY_URL);
+		}
+		String domainName = setting(PROPERTY_DOMAIN);
+		if (domainName == null) {
+			throw new IOException("Can't find the domain: set " + propertyName(PROPERTY_DOMAIN) + " or " + DEFAULT_PROPERTY_PREFIX + "." + PROPERTY_DOMAIN);
+		}
+		String user = setting(PROPERTY_USER);
+		String poolType = setting(PROPERTY_POOL);
+		boolean upgrade = !"false".equalsIgnoreCase(setting(PROPERTY_UPGRADE_SCHEMA));
+		String password = null;
+		String configured = setting(PROPERTY_PASSWORD);
+		if (configured != null) {
+			char[] pw = Credentials.secret(configured, new CredentialRequest("jdbc", PROPERTY_PASSWORD, null, user));
+			password = new String(pw);
+			java.util.Arrays.fill(pw, '\0');
+		}
+		ConnectionPool pool;
+		try {
+			pool = ConnectionPools.getConnectionPool(poolType, url, user, password);
+			if (!pool.awaitStart(DEFAULT_POOL_START_MS)) {
+				throw new SQLException("The connection pool did not start in " + DEFAULT_POOL_START_MS + " ms");
+			}
+		} catch (SQLException e) {
+			ConnectionPools.removeConnectionPool(poolType, url, user, password);
+			throw new UserRegistryUnavailableException("Can't open the database " + url + ": " + e.getMessage(), e);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new UserRegistryUnavailableException("Interrupted while the connection pool was starting", e);
+		}
+		try {
+			JdbcDomainRegistry registry = JdbcDomainRegistry.open(new PoolDataSource(pool), upgrade);
+			Domain found = registry.findDomain(domainName)
+					.orElseThrow(() -> new IOException("There is no domain named " + domainName + " in " + url));
+			this.db = registry.db();
+			this.domain = (JdbcDomain) found;
+			this.ownedPool = new String[] { poolType, url, user, password };
+		} catch (IOException | RuntimeException e) {
+			ConnectionPools.removeConnectionPool(poolType, url, user, password);
+			throw e;
+		}
 	}
 
 	/** A row of iam_entity, before it is made into a principal */
@@ -710,7 +808,12 @@ public final class JdbcUserRegistry implements UserRegistry {
 	}
 
 	@Override
-	public void close() {
-		// the data source belongs to whoever opened the registry
+	public synchronized void close() {
+		// a database given to the constructor belongs to whoever opened it; a pool made by initialize is closed here
+		String[] pool = ownedPool;
+		ownedPool = null;
+		if (pool != null) {
+			ConnectionPools.removeConnectionPool(pool[0], pool[1], pool[2], pool[3]);
+		}
 	}
 }
