@@ -47,6 +47,7 @@ import us.bringardner.parley.iam.credential.PasswordCredential;
 import us.bringardner.parley.iam.credential.ProofCredential;
 import us.bringardner.parley.iam.credential.TokenCredential;
 import us.bringardner.parley.iam.domain.Domain;
+import us.bringardner.parley.iam.domain.DomainChanges;
 import us.bringardner.parley.iam.domain.DomainEntity;
 import us.bringardner.parley.iam.domain.Group;
 import us.bringardner.parley.iam.domain.LoginResult;
@@ -60,9 +61,10 @@ import us.bringardner.parley.iam.domain.User;
  * <p>The credential types stored in iam_credential, and the mechanism names a domain lists in
  * iam_domain_auth_mechanism for them:
  * <ul>
- * <li>{@code password}: a {@link PasswordHash} value; mechanism {@code plain}</li>
- * <li>{@code scram-sha-256}: {@link ScramCredentials#format()} text, handed to the protocol's check
- * as a {@link ScramCredentials}, as the file registry does; mechanism {@code scram-sha-256}</li>
+ * <li>{@code scram-sha-256}: {@link ScramCredentials#format()} text, a user's password (decision 63).
+ * It is handed to a protocol's check as a {@link ScramCredentials}, as the file registry does
+ * (mechanism {@code scram-sha-256}), and it also checks a plain password, by deriving the stored key
+ * from the typed one (mechanism {@code plain})</li>
  * <li>{@code ssh-public-keys}: one row for each key, handed to the check as text; mechanism {@code publickey}</li>
  * <li>{@code token}: lookup_key is {@link LookupKeys#token(String)}; mechanism {@code token}</li>
  * <li>{@code certificate}: lookup_key is {@link LookupKeys#certificate}; mechanism {@code certificate}</li>
@@ -71,7 +73,7 @@ import us.bringardner.parley.iam.domain.User;
  */
 final class JdbcDomain implements Domain {
 
-	static final String PASSWORD = "password";
+	static final String SCRAM = "scram-sha-256";
 	static final String TOKEN = "token";
 	static final String CERTIFICATE = "certificate";
 
@@ -298,14 +300,14 @@ final class JdbcDomain implements Domain {
 		if (credential.getUser() == null) {
 			return LoginResult.refused("no user name");
 		}
-		Found found = findWithCredentials(credential.getUser(), PASSWORD);
+		Found found = findWithCredentials(credential.getUser(), SCRAM);
 		if (found == null) {
 			return LoginResult.refused("unknown user");
 		}
 		char[] password = credential.getPassword();
 		try {
 			for (String stored : found.values) {
-				if (PasswordHash.verify(password, stored)) {
+				if (ScramPassword.verify(password, ScramCredentials.parse(stored))) {
 					return LoginResult.authenticated((User) found.user, "password");
 				}
 			}
@@ -358,6 +360,11 @@ final class JdbcDomain implements Domain {
 			}
 		});
 		return user == null ? LoginResult.refused("no active user holds it") : LoginResult.authenticated((User) user, method);
+	}
+
+	@Override
+	public void apply(DomainChanges changes) throws UserRegistryUnavailableException {
+		new DomainWriter(db, id).apply(changes);
 	}
 
 	@Override

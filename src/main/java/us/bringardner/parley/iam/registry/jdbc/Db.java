@@ -69,6 +69,65 @@ final class Db {
 		}
 	}
 
+	/**
+	 * Runs work as one transaction: committed when it ends normally, rolled back when it throws.
+	 * A step that can't work (IllegalArgumentException) rolls back and is thrown as it is; a
+	 * constraint violation, which can only come from a change made at the same moment, is reported
+	 * the same way; any other SQLException means the registry is unavailable.
+	 */
+	<T> T write(Work<T> work) throws UserRegistryUnavailableException {
+		try (Connection con = dataSource.getConnection()) {
+			boolean auto = con.getAutoCommit();
+			con.setAutoCommit(false);
+			try {
+				T ret = work.run(con);
+				con.commit();
+				return ret;
+			} catch (SQLException | RuntimeException e) {
+				try {
+					con.rollback();
+				} catch (SQLException again) {
+					e.addSuppressed(again);
+				}
+				throw e;
+			} finally {
+				try {
+					con.setAutoCommit(auto);
+				} catch (SQLException ignore) {
+					// the connection is closed next
+				}
+			}
+		} catch (SQLException e) {
+			String state = e.getSQLState();
+			if (state != null && state.startsWith("23")) {
+				throw new IllegalArgumentException("The change conflicts with one made at the same time: " + e.getMessage(), e);
+			}
+			throw new UserRegistryUnavailableException("The user registry database can't be used: " + e.getMessage(), e);
+		}
+	}
+
+	/** @return the id of the status with this name, as the status table has it */
+	int statusId(Connection con, String name) throws SQLException {
+		for (Status s : statuses.values()) {
+			if (s.getName().equals(name)) {
+				return s.getId();
+			}
+		}
+		try (PreparedStatement ps = con.prepareStatement("SELECT id, name, description FROM iam_status")) {
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					statuses.put(rs.getInt(1), new Status(rs.getInt(1), rs.getString(2), rs.getString(3)));
+				}
+			}
+		}
+		for (Status s : statuses.values()) {
+			if (s.getName().equals(name)) {
+				return s.getId();
+			}
+		}
+		throw new SQLException("iam_status has no row named " + name);
+	}
+
 	/** @return the status with this id; the table is read again once when the id is new */
 	Status status(Connection con, int id) throws SQLException {
 		Status s = statuses.get(id);

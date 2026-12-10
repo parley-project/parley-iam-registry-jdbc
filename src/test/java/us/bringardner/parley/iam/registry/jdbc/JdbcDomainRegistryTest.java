@@ -245,8 +245,8 @@ class JdbcDomainRegistryTest {
 		update("INSERT INTO iam_attribute (entity_id, name, attribute_value) VALUES ('g1', 'gid', '1000')");
 		update("INSERT INTO iam_grant (entity_id, permission) VALUES ('g1', 'shell')");
 		update("INSERT INTO iam_grant (entity_id, permission) VALUES ('u1', 'ADMIN')");
-		credential("c1", "u1", "password", PasswordHash.hash("s3cret".toCharArray(), 1000), null, null);
-		credential("c2", "u2", "password", PasswordHash.hash("bobpw".toCharArray(), 1000), null, null);
+		credential("c1", "u1", "scram-sha-256", ScramPassword.create("s3cret".toCharArray()).format(), null, null);
+		credential("c2", "u2", "scram-sha-256", ScramPassword.create("bobpw".toCharArray()).format(), null, null);
 	}
 
 	private static PasswordCredential password(String user, String secret) {
@@ -424,12 +424,15 @@ class JdbcDomainRegistryTest {
 		assertEquals(Arrays.asList("ssh-ed25519 AAAA-one", "ssh-ed25519 AAAA-two"), seen);
 		assertEquals(Outcome.REFUSED, domain.authenticate(
 				new ProofCredential("alice", StoredCredentialType.SSH_PUBLIC_KEYS, stored -> false, REQUESTER)).getOutcome());
+		update("DELETE FROM iam_credential WHERE user_id = 'u1' AND credential_type = 'scram-sha-256'");
 		assertEquals(Outcome.REFUSED, domain.authenticate(
-				new ProofCredential("alice", StoredCredentialType.SCRAM_SHA_256, stored -> true, REQUESTER)).getOutcome());
+				new ProofCredential("alice", StoredCredentialType.SCRAM_SHA_256, stored -> true, REQUESTER)).getOutcome(),
+				"a user with no value of the type asked for is refused");
 	}
 
 	@Test
 	void aScramValueReachesTheCheckAsScramCredentials() throws Exception {
+		update("DELETE FROM iam_credential WHERE user_id = 'u1'");
 		ScramCredentials scram = new ScramCredentials(new byte[] { 1, 2, 3, 4 }, 4096, new byte[] { 5, 6, 7 }, new byte[] { 8, 9, 10 });
 		credential("s0", "u1", "scram-sha-256", "not a scram value", null, null);
 		credential("s1", "u1", "scram-sha-256", scram.format(), null, null);
@@ -506,28 +509,28 @@ class JdbcDomainRegistryTest {
 	}
 
 	@Test
-	void passwordHashesVerifyAndAreSalted() {
-		String one = PasswordHash.hash("pw".toCharArray(), 1000);
-		String two = PasswordHash.hash("pw".toCharArray(), 1000);
-		assertNotEquals(one, two);
-		assertTrue(one.startsWith("{PBKDF2}1000:"));
-		assertTrue(PasswordHash.verify("pw".toCharArray(), one));
-		assertFalse(PasswordHash.verify("PW".toCharArray(), one));
-		assertFalse(PasswordHash.verify("pw".toCharArray(), "plain text"));
-		assertFalse(PasswordHash.verify("pw".toCharArray(), "{PBKDF2}1000:bad"));
-		assertFalse(PasswordHash.verify("pw".toCharArray(), "{PBKDF2}x:AAAA:AAAA"));
-		assertFalse(PasswordHash.verify(null, one));
+	void aPasswordIsCheckedThroughItsScramValue() {
+		char[] pw = "pw".toCharArray();
+		ScramCredentials one = ScramPassword.create(pw);
+		ScramCredentials two = ScramPassword.create(pw);
+		assertNotEquals(one.format(), two.format(), "each value has its own salt");
+		assertEquals(ScramPassword.DEFAULT_ITERATIONS, one.getIterations());
+		assertTrue(ScramPassword.verify("pw".toCharArray(), one));
+		assertFalse(ScramPassword.verify("PW".toCharArray(), one));
+		assertFalse(ScramPassword.verify(null, one));
+		assertFalse(ScramPassword.verify("pw".toCharArray(), null));
 	}
 
 	@Test
-	void aHashInTheFileRegistrysFormatIsAccepted() throws Exception {
-		// made by hand with the JDK, the way FileUserRegistry.hashPassword makes one
+	void aScramValueIsTheOneParleyNetMakes() {
+		// made by ScramMechanism.SHA_256.deriveCredentials("pencil", salt 1..16, 4096) in parley-net
 		byte[] salt = new byte[16];
-		Arrays.fill(salt, (byte) 7);
-		javax.crypto.spec.PBEKeySpec spec = new javax.crypto.spec.PBEKeySpec("hello".toCharArray(), salt, 2000, 256);
-		byte[] hash = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
-		String stored = "{PBKDF2}2000:" + Base64.getEncoder().encodeToString(salt) + ":" + Base64.getEncoder().encodeToString(hash);
-		assertTrue(PasswordHash.verify("hello".toCharArray(), stored));
-		assertFalse(PasswordHash.verify("help".toCharArray(), stored));
+		for (int i = 0; i < salt.length; i++) {
+			salt[i] = (byte) (i + 1);
+		}
+		String expected = "4096:AQIDBAUGBwgJCgsMDQ4PEA==:B9Mb8TSkDsvpddTD0BDmSDpJAo08+gvK8zcSCGRjCZw=:0z4kjgndRyJQnA93HtYE376F1vMDI59QM1nDcPyu8Rw=";
+		assertEquals(expected, ScramPassword.derive("pencil".toCharArray(), salt, 4096).format());
+		assertTrue(ScramPassword.verify("pencil".toCharArray(), ScramCredentials.parse(expected)));
+		assertFalse(ScramPassword.verify("pencil2".toCharArray(), ScramCredentials.parse(expected)));
 	}
 }
