@@ -27,6 +27,12 @@
 	</properties>
 
 	<dependencies>
+		<!-- The iam2 interfaces this registry implements -->
+		<dependency>
+			<groupId>us.bringardner.parley</groupId>
+			<artifactId>parley-iam</artifactId>
+			<version>${project.version}</version>
+		</dependency>
 		<!-- Creates and checks the tables from generic.ddl -->
 		<dependency>
 			<groupId>us.bringardner.parley</groupId>
