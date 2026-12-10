@@ -42,13 +42,12 @@ import us.bringardner.parley.iam.Credential;
 import us.bringardner.parley.iam.EntityId;
 import us.bringardner.parley.iam.ParleyPermission;
 import us.bringardner.parley.iam.ParleyPrincipal;
-import us.bringardner.parley.iam.PermissionManager;
 import us.bringardner.parley.iam.PrincipalChanges;
-import us.bringardner.parley.iam.PrincipalManager;
 import us.bringardner.parley.iam.ProtectedResource;
 import us.bringardner.parley.iam.Requester;
 import us.bringardner.parley.iam.StoredCredential;
 import us.bringardner.parley.iam.StoredCredentialType;
+import us.bringardner.parley.iam.UserRegistry;
 import us.bringardner.parley.iam.UserRegistryUnavailableException;
 import us.bringardner.parley.iam.credential.PasswordCredential;
 import us.bringardner.parley.iam.credential.ProofCredential;
@@ -56,10 +55,11 @@ import us.bringardner.parley.iam.domain.Domain;
 import us.bringardner.parley.iam.domain.DomainChanges;
 import us.bringardner.parley.iam.domain.LoginResult;
 import us.bringardner.parley.iam.permission.BasicParleyPermission;
+import us.bringardner.parley.iam.permission.StandardPermissions;
 import us.bringardner.parley.iam.principal.BasicParleyPrincipal;
 
 /**
- * Today's {@link PrincipalManager} and {@link PermissionManager} over one domain of the database
+ * Today's {@link UserRegistry} over one domain of the database
  * registry, so a server that asks for a user registry can be given the database without change
  * (decision 55: the old and the new interfaces live side by side).
  * <p>
@@ -70,10 +70,17 @@ import us.bringardner.parley.iam.principal.BasicParleyPrincipal;
  * may do what sees active users and groups only; what is read to manage them also sees users
  * that are switched off (inactive, locked, pending), never deleted ones.
  * <p>
+ * Who may change the domain: an active user of it who holds {@code admin}, directly or through a
+ * group ({@link #canModify}); {@link #apply(ParleyPrincipal, PrincipalChanges)} makes the whole
+ * change set or, for anyone else, none of it. The grants table keeps plain permission names, so
+ * there is no authority over one group alone. The single-step methods and
+ * {@link #apply(PrincipalChanges)} are setup methods that don't check who is asking (the first
+ * administrator is made that way).
+ * <p>
  * Passwords that come in are copied by the change set and wiped by it; the callers' arrays are
  * wiped here too.
  */
-public final class JdbcUserRegistry implements PrincipalManager, PermissionManager {
+public final class JdbcUserRegistry implements UserRegistry {
 
 	private static final String ACTIVE = "active";
 
@@ -454,7 +461,44 @@ public final class JdbcUserRegistry implements PrincipalManager, PermissionManag
 
 	// ---------- changing ----------
 
+	// ---------- who may change the domain ----------
+
+	/**
+	 * True for an active user of this domain who holds {@code admin}, directly or through a group.
+	 * A group, a user that is switched off, one of another domain and null are refused.
+	 */
 	@Override
+	public boolean canModify(ParleyPrincipal principal) throws UserRegistryUnavailableException {
+		if (principal == null) {
+			return false;
+		}
+		Requester asker = Requester.withoutAddress("registry")
+				.loggedIn(AuthenticationResult.authenticated(principal, "registry"));
+		AuthorizationResult result = checkPermission(asker, new BasicParleyPermission(StandardPermissions.ADMIN, null), null);
+		if (result.getStatus() == AuthorizationResult.Status.UNAVAILABLE) {
+			throw new UserRegistryUnavailableException(result.getReason());
+		}
+		return result.getStatus() == AuthorizationResult.Status.ALLOWED;
+	}
+
+	/**
+	 * All the steps or none: a refusal (the principal can't change the domain) changes nothing and
+	 * returns false. A step that can't work throws IllegalArgumentException and changes nothing.
+	 * The passwords in the change set are not wiped here (the caller clears the change set).
+	 */
+	@Override
+	public boolean apply(ParleyPrincipal principal, PrincipalChanges changes) throws UserRegistryUnavailableException {
+		if (changes == null) {
+			throw new IllegalArgumentException("No changes");
+		}
+		if (!canModify(principal)) {
+			return false;
+		}
+		apply(changes);
+		return true;
+	}
+
+
 	public void apply(PrincipalChanges changes) throws UserRegistryUnavailableException {
 		if (changes == null || changes.isEmpty()) {
 			return;
@@ -528,13 +572,11 @@ public final class JdbcUserRegistry implements PrincipalManager, PermissionManag
 		});
 	}
 
-	@Override
 	public ParleyPrincipal createUser(String name) throws UserRegistryUnavailableException {
 		apply(new PrincipalChanges().createUser(name));
 		return refreshed(name);
 	}
 
-	@Override
 	public ParleyPrincipal createGroup(String name) throws UserRegistryUnavailableException {
 		apply(new PrincipalChanges().createGroup(name));
 		return refreshed(name);
@@ -554,7 +596,6 @@ public final class JdbcUserRegistry implements PrincipalManager, PermissionManag
 		return name;
 	}
 
-	@Override
 	public boolean deletePrincipal(ParleyPrincipal principal) throws UserRegistryUnavailableException {
 		String name = nameOf(principal);
 		if (name == null) {
@@ -564,7 +605,6 @@ public final class JdbcUserRegistry implements PrincipalManager, PermissionManag
 		return true;
 	}
 
-	@Override
 	public ParleyPrincipal setAttribute(ParleyPrincipal principal, String name, String value)
 			throws UserRegistryUnavailableException {
 		String holder = requireName(principal);
@@ -588,7 +628,6 @@ public final class JdbcUserRegistry implements PrincipalManager, PermissionManag
 		});
 	}
 
-	@Override
 	public boolean addMember(ParleyPrincipal group, ParleyPrincipal member) throws UserRegistryUnavailableException {
 		String groupName = requireName(group);
 		String memberName = requireName(member);
@@ -599,7 +638,6 @@ public final class JdbcUserRegistry implements PrincipalManager, PermissionManag
 		return true;
 	}
 
-	@Override
 	public boolean removeMember(ParleyPrincipal group, ParleyPrincipal member) throws UserRegistryUnavailableException {
 		String groupName = requireName(group);
 		String memberName = requireName(member);
@@ -610,7 +648,6 @@ public final class JdbcUserRegistry implements PrincipalManager, PermissionManag
 		return true;
 	}
 
-	@Override
 	public void setPassword(ParleyPrincipal user, char[] password) throws UserRegistryUnavailableException {
 		String name = requireName(user);
 		apply(new PrincipalChanges().setPassword(name, password));
@@ -619,7 +656,6 @@ public final class JdbcUserRegistry implements PrincipalManager, PermissionManag
 		}
 	}
 
-	@Override
 	public boolean removePassword(ParleyPrincipal user) throws UserRegistryUnavailableException {
 		String name = requireName(user);
 		boolean had = db.read(con -> {
@@ -636,12 +672,10 @@ public final class JdbcUserRegistry implements PrincipalManager, PermissionManag
 		return had;
 	}
 
-	@Override
 	public void setEnabled(ParleyPrincipal user, boolean enabled) throws UserRegistryUnavailableException {
 		apply(new PrincipalChanges().setEnabled(requireName(user), enabled));
 	}
 
-	@Override
 	public boolean grant(ParleyPrincipal holder, ParleyPermission permission) throws UserRegistryUnavailableException {
 		String name = serverWide(permission);
 		String who = requireName(holder);
@@ -652,7 +686,6 @@ public final class JdbcUserRegistry implements PrincipalManager, PermissionManag
 		return true;
 	}
 
-	@Override
 	public boolean revoke(ParleyPrincipal holder, ParleyPermission permission) throws UserRegistryUnavailableException {
 		String name = serverWide(permission);
 		String who = requireName(holder);

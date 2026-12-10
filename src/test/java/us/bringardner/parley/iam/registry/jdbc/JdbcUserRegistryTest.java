@@ -55,7 +55,7 @@ import us.bringardner.parley.iam.EntityId;
 import us.bringardner.parley.iam.ParleyPermission;
 import us.bringardner.parley.iam.ParleyPrincipal;
 import us.bringardner.parley.iam.PrincipalChanges;
-import us.bringardner.parley.iam.PrincipalManager.Kind;
+import us.bringardner.parley.iam.UserRegistry.Kind;
 import us.bringardner.parley.iam.permission.BasicParleyPermission;
 import us.bringardner.parley.iam.permission.StandardPermissions;
 import us.bringardner.parley.iam.Requester;
@@ -67,7 +67,7 @@ import us.bringardner.parley.iam.credential.PasswordCredential;
 import us.bringardner.parley.iam.credential.ProofCredential;
 
 /**
- * Tries the old PrincipalManager and PermissionManager over the database registry: what each
+ * Tries the UserRegistry over the database registry: what each
  * method returns and does, as the file registry does it. Runs on HSQLDB;
  * -Dparley.iam.test.url=... (and .user, .password, with the driver on the class path) runs it on
  * another empty database instead.
@@ -407,6 +407,64 @@ class JdbcUserRegistryTest {
 				users.authenticate(new PasswordCredential("alice", "x".toCharArray(), REQUESTER)).getStatus());
 		assertEquals(AuthorizationResult.Status.UNAVAILABLE,
 				users.checkPermission(loggedIn(alice), perm("mail.read"), null).getStatus());
+		broken.set(Boolean.FALSE);
+	}
+
+	@Test
+	void anAdministratorChangesTheDomain() throws Exception {
+		ParleyPrincipal alice = users.findPrincipal("alice");
+		assertFalse(users.canModify(alice), "alice holds nothing yet");
+		assertTrue(users.grant(alice, perm(StandardPermissions.ADMIN)));
+		assertTrue(users.canModify(alice));
+		PrincipalChanges changes = new PrincipalChanges().createUser("zoe").setPassword("zoe", "pw".toCharArray());
+		assertTrue(users.apply(alice, changes));
+		changes.clear();
+		assertEquals("zoe", users.findPrincipal("zoe").getName());
+	}
+
+	@Test
+	void anAdministratorThroughAGroupChangesTheDomain() throws Exception {
+		ParleyPrincipal alice = users.findPrincipal("alice");
+		ParleyPrincipal group = users.createGroup("ops");
+		assertTrue(users.grant(group, perm(StandardPermissions.ADMIN)));
+		assertFalse(users.canModify(alice));
+		assertTrue(users.addMember(group, alice));
+		assertTrue(users.canModify(alice));
+	}
+
+	@Test
+	void othersAreRefusedAndNothingChanges() throws Exception {
+		ParleyPrincipal alice = users.findPrincipal("alice");
+		ParleyPrincipal group = users.createGroup("ops");
+		users.grant(group, perm(StandardPermissions.ADMIN));
+		ParleyPrincipal off = users.createUser("off");
+		users.grant(off, perm(StandardPermissions.ADMIN));
+		users.setEnabled(off, false);
+		ParleyPrincipal stranger = new us.bringardner.parley.iam.principal.BasicParleyPrincipal(
+				EntityId.random(), "stranger", false, new java.util.HashMap<>());
+		for (ParleyPrincipal asker : new ParleyPrincipal[] { alice, group, off, stranger, null }) {
+			assertFalse(users.canModify(asker), String.valueOf(asker));
+			assertFalse(users.apply(asker, new PrincipalChanges().createUser("eve")), String.valueOf(asker));
+		}
+		assertEquals(null, users.findPrincipal("eve"));
+	}
+
+	@Test
+	void aStepThatCannotWorkChangesNothingForAnAdministrator() throws Exception {
+		ParleyPrincipal alice = users.findPrincipal("alice");
+		users.grant(alice, perm(StandardPermissions.ADMIN));
+		PrincipalChanges changes = new PrincipalChanges().createUser("ann").addMember("nogroup", "ann");
+		assertThrows(IllegalArgumentException.class, () -> users.apply(alice, changes));
+		assertEquals(null, users.findPrincipal("ann"));
+	}
+
+	@Test
+	void anUnreachableDatabaseIsSaidSoForChanges() throws Exception {
+		ParleyPrincipal alice = users.findPrincipal("alice");
+		users.grant(alice, perm(StandardPermissions.ADMIN));
+		broken.set(Boolean.TRUE);
+		assertThrows(UserRegistryUnavailableException.class, () -> users.canModify(alice));
+		assertThrows(UserRegistryUnavailableException.class, () -> users.apply(alice, new PrincipalChanges().createUser("x")));
 		broken.set(Boolean.FALSE);
 	}
 
