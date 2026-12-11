@@ -354,14 +354,18 @@ final class RegistryWriter {
 	}
 
 	private void setPassword(Connection con, Row user, char[] password) throws SQLException {
-		String scramValue = ScramPassword.create(password, db.getScramIterations()).format();
-		removePassword(con, user); // a user has one password value (decision 63)
+		storeScram(con, user, ScramPassword.create(password, db.getScramIterations()).format());
+	}
+
+	/** Stores a password value that is already made, in place of any the user has (a user has one password value, decision 63) */
+	void storeScram(Connection con, Row user, String value) throws SQLException {
+		removePassword(con, user);
 		try (PreparedStatement ps = con.prepareStatement(
 				"INSERT INTO iam_credential (id, user_id, credential_type, credential_value, created) VALUES (?, ?, ?, ?, ?)")) {
 			ps.setString(1, UUID.randomUUID().toString());
 			ps.setString(2, user.id);
 			ps.setString(3, SCRAM);
-			ps.setString(4, scramValue);
+			ps.setString(4, value);
 			ps.setTimestamp(5, new Timestamp(System.currentTimeMillis()));
 			ps.executeUpdate();
 		}
