@@ -31,7 +31,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.UUID;
 
-import org.hsqldb.jdbc.JDBCDataSource;
+import us.bringardner.parley.files.jdbcfile.pool.ConnectionPool;
 
 /**
  * A database of its own in memory. It holds one connection open so the database lives as long as the test does, and
@@ -41,21 +41,42 @@ final class TestDb implements AutoCloseable {
 
 	private final String url = "jdbc:hsqldb:mem:t" + UUID.randomUUID().toString().replace("-", "");
 	private final Connection keepAlive;
-	private final JDBCDataSource dataSource = new JDBCDataSource();
+	/** Opens a new connection each time, as a pool hands one out; the registry closes what it takes */
+	private final ConnectionPool pool = new ConnectionPool() {
+		@Override
+		public Connection getConnection() throws SQLException {
+			return DriverManager.getConnection(url, "SA", "");
+		}
+
+		@Override
+		public boolean isRunning() {
+			return true;
+		}
+
+		@Override
+		public boolean awaitStart(long timeoutMillis) {
+			return true;
+		}
+
+		@Override
+		public void destroyAll() {
+		}
+
+		@Override
+		public void close() {
+		}
+	};
 
 	TestDb() throws SQLException {
 		keepAlive = DriverManager.getConnection(url, "SA", "");
-		dataSource.setUrl(url);
-		dataSource.setUser("SA");
-		dataSource.setPassword("");
 	}
 
 	String url() {
 		return url;
 	}
 
-	JDBCDataSource dataSource() {
-		return dataSource;
+	ConnectionPool pool() {
+		return pool;
 	}
 
 	int count(String sql) throws SQLException {

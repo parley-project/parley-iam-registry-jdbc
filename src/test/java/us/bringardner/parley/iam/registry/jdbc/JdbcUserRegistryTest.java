@@ -73,7 +73,7 @@ class JdbcUserRegistryTest {
 	@BeforeEach
 	void open() throws SQLException, UserRegistryUnavailableException {
 		database = new TestDb();
-		users = new JdbcUserRegistry(database.dataSource(), "example.com", null, true);
+		users = new JdbcUserRegistry(database.pool(), "example.com", null, true);
 	}
 
 	@AfterEach
@@ -167,7 +167,7 @@ class JdbcUserRegistryTest {
 	@Test
 	void aRegistryWithNoDefaultDomainNeedsTheDomainInAName() throws Exception {
 		try (TestDb other = new TestDb()) {
-			JdbcUserRegistry none = new JdbcUserRegistry(other.dataSource(), null, null, true);
+			JdbcUserRegistry none = new JdbcUserRegistry(other.pool(), null, null, true);
 			try {
 				assertTrue(none.apply(UserRegistry.SUPER_USER, new PrincipalChanges().createDomain("example.com")));
 				IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
@@ -260,7 +260,7 @@ class JdbcUserRegistryTest {
 	@Test
 	void aNewDomainGetsTheMechanismsOfTheSetting() throws Exception {
 		try (TestDb other = new TestDb()) {
-			JdbcUserRegistry plain = new JdbcUserRegistry(other.dataSource(), null, Arrays.asList("SCRAM-SHA-256", "plain", "scram-sha-256"), true);
+			JdbcUserRegistry plain = new JdbcUserRegistry(other.pool(), null, Arrays.asList("SCRAM-SHA-256", "plain", "scram-sha-256"), true);
 			try {
 				assertEquals(Arrays.asList("scram-sha-256", "plain"), plain.getMechanisms(), "lower case, once each");
 				assertTrue(plain.apply(UserRegistry.SUPER_USER, new PrincipalChanges().createDomain("example.com")));

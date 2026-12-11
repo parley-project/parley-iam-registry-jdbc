@@ -40,8 +40,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-import javax.sql.DataSource;
-
 import us.bringardner.parley.core.BaseObject;
 import us.bringardner.parley.files.credentials.CredentialRequest;
 import us.bringardner.parley.files.credentials.Credentials;
@@ -147,18 +145,18 @@ public class JdbcUserRegistry extends BaseObject implements UserRegistry {
 	/**
 	 * A registry over a database that someone else opened and closes.
 	 *
-	 * @param dataSource the database
+	 * @param pool the database; whoever opened it closes it
 	 * @param defaultDomain the domain a name with no {@code @domain} part belongs to, or null for none
 	 * @param mechanisms what a domain made by this registry allows; null or empty for {@value #DEFAULT_MECHANISMS}
 	 * @param upgradeSchema true to make or upgrade the tables, false to only check them
 	 * @throws UserRegistryUnavailableException when the database can't be used
 	 */
-	public JdbcUserRegistry(DataSource dataSource, String defaultDomain, List<String> mechanisms, boolean upgradeSchema)
+	public JdbcUserRegistry(ConnectionPool pool, String defaultDomain, List<String> mechanisms, boolean upgradeSchema)
 			throws UserRegistryUnavailableException {
-		start(dataSource, defaultDomain, mechanisms, DEFAULT_SCRAM_ITERATIONS, upgradeSchema);
+		start(pool, defaultDomain, mechanisms, DEFAULT_SCRAM_ITERATIONS, upgradeSchema);
 	}
 
-	private void start(DataSource dataSource, String domain, List<String> allowed, int iterations, boolean upgrade)
+	private void start(ConnectionPool pool, String domain, List<String> allowed, int iterations, boolean upgrade)
 			throws UserRegistryUnavailableException {
 		if (iterations < MIN_SCRAM_ITERATIONS) {
 			throw new IllegalArgumentException("A password value needs at least " + MIN_SCRAM_ITERATIONS + " iterations");
@@ -178,7 +176,7 @@ public class JdbcUserRegistry extends BaseObject implements UserRegistry {
 		if (list.isEmpty()) {
 			list.add(DEFAULT_MECHANISMS);
 		}
-		Db made = new Db(dataSource, iterations);
+		Db made = new Db(pool, iterations);
 		made.read(con -> {
 			try {
 				InstallReport report = IamSchema.install(con, upgrade);
@@ -258,7 +256,7 @@ public class JdbcUserRegistry extends BaseObject implements UserRegistry {
 			throw new UserRegistryUnavailableException("Interrupted while the connection pool was starting", e);
 		}
 		try {
-			start(new PoolDataSource(pool), setting(PROPERTY_DOMAIN), allowed, iterations, upgrade);
+			start(pool, setting(PROPERTY_DOMAIN), allowed, iterations, upgrade);
 			this.ownedPool = new String[] { poolType, url, user, password };
 		} catch (IOException | RuntimeException e) {
 			ConnectionPools.removeConnectionPool(poolType, url, user, password);
