@@ -18,6 +18,12 @@
 -- A nullable active_key holds the lowercase name while a record is not deleted and is NULL once it is,
 -- so a plain UNIQUE constraint means "unique among records that are not deleted" (decision 41).
 -- Databases that treat NULLs in a UNIQUE constraint as equal (SQL Server) need an override file.
+-- A domain is an iam_entity row of kind 'domain', like a user or a group (decisions 120, 123). Every domain
+-- row has the same domain_id, the nil UUID, so the one unique key on (domain_id, active_key) keeps domain
+-- names unique among domains that are not deleted, as it keeps user and group names unique within a domain.
+-- A user or group has the id of its domain row as domain_id. domain_kind is empty on a domain row and
+-- 'domain' on a user or group; the composite foreign key on (domain_id, domain_kind) is skipped by every
+-- database when domain_kind is empty, and forces a user or group to point at a real domain row.
 
 -- block: iam_status
 -- create-if-missing: SELECT id, name, description FROM iam_status WHERE 1 = 0
@@ -29,33 +35,13 @@ CREATE TABLE iam_status (
 	CONSTRAINT iam_status_name_uq UNIQUE (name)
 );
 
--- block: iam_domain
--- create-if-missing: SELECT id, name, active_key, status_id FROM iam_domain WHERE 1 = 0
-CREATE TABLE iam_domain (
-	id VARCHAR(36) NOT NULL,
-	name VARCHAR(255) NOT NULL,
-	active_key VARCHAR(255) DEFAULT NULL,
-	status_id INTEGER NOT NULL,
-	CONSTRAINT iam_domain_pk PRIMARY KEY (id),
-	CONSTRAINT iam_domain_active_uq UNIQUE (active_key),
-	CONSTRAINT iam_domain_status_fk FOREIGN KEY (status_id) REFERENCES iam_status (id)
-);
-
--- block: iam_domain_auth_mechanism
--- create-if-missing: SELECT domain_id, mechanism FROM iam_domain_auth_mechanism WHERE 1 = 0
-CREATE TABLE iam_domain_auth_mechanism (
-	domain_id VARCHAR(36) NOT NULL,
-	mechanism VARCHAR(64) NOT NULL,
-	CONSTRAINT iam_domain_auth_mechanism_pk PRIMARY KEY (domain_id, mechanism),
-	CONSTRAINT iam_domain_auth_mechanism_domain_fk FOREIGN KEY (domain_id) REFERENCES iam_domain (id)
-);
-
 -- block: iam_entity
--- create-if-missing: SELECT id, domain_id, kind, name, name_key, active_key, status_id FROM iam_entity WHERE 1 = 0
+-- create-if-missing: SELECT id, domain_id, domain_kind, kind, name, name_key, active_key, status_id FROM iam_entity WHERE 1 = 0
 -- A user's primary group is a row of iam_attribute named primary_group, not a column here (decision 48).
 CREATE TABLE iam_entity (
 	id VARCHAR(36) NOT NULL,
 	domain_id VARCHAR(36) NOT NULL,
+	domain_kind VARCHAR(8) DEFAULT NULL,
 	kind VARCHAR(8) NOT NULL,
 	name VARCHAR(255) NOT NULL,
 	name_key VARCHAR(255) NOT NULL,
@@ -65,12 +51,26 @@ CREATE TABLE iam_entity (
 	CONSTRAINT iam_entity_id_kind_uq UNIQUE (id, kind),
 	CONSTRAINT iam_entity_domain_id_kind_uq UNIQUE (domain_id, id, kind),
 	CONSTRAINT iam_entity_active_uq UNIQUE (domain_id, active_key),
-	CONSTRAINT iam_entity_domain_fk FOREIGN KEY (domain_id) REFERENCES iam_domain (id),
+	CONSTRAINT iam_entity_domain_fk FOREIGN KEY (domain_id, domain_kind) REFERENCES iam_entity (id, kind),
 	CONSTRAINT iam_entity_status_fk FOREIGN KEY (status_id) REFERENCES iam_status (id),
-	CONSTRAINT iam_entity_kind_ck CHECK (kind IN ('user', 'group'))
+	CONSTRAINT iam_entity_kind_ck CHECK (kind IN ('user', 'group', 'domain')),
+	CONSTRAINT iam_entity_domain_ck CHECK ((kind = 'domain' AND domain_id = '00000000-0000-0000-0000-000000000000' AND domain_kind IS NULL)
+		OR (kind <> 'domain' AND domain_kind = 'domain'))
 );
 CREATE INDEX iam_entity_name_idx ON iam_entity (domain_id, name_key);
 CREATE INDEX iam_entity_kind_idx ON iam_entity (domain_id, kind);
+
+-- block: iam_domain_auth_mechanism
+-- create-if-missing: SELECT domain_id, domain_kind, mechanism FROM iam_domain_auth_mechanism WHERE 1 = 0
+-- The authentication mechanisms a domain allows (decision 47); domain_kind is a fixed value so only a domain row qualifies.
+CREATE TABLE iam_domain_auth_mechanism (
+	domain_id VARCHAR(36) NOT NULL,
+	domain_kind VARCHAR(8) DEFAULT 'domain' NOT NULL,
+	mechanism VARCHAR(64) NOT NULL,
+	CONSTRAINT iam_domain_auth_mechanism_pk PRIMARY KEY (domain_id, mechanism),
+	CONSTRAINT iam_domain_auth_mechanism_domain_fk FOREIGN KEY (domain_id, domain_kind) REFERENCES iam_entity (id, kind),
+	CONSTRAINT iam_domain_auth_mechanism_kind_ck CHECK (domain_kind = 'domain')
+);
 
 -- block: iam_membership
 -- create-if-missing: SELECT domain_id, user_id, user_kind, group_id, group_kind FROM iam_membership WHERE 1 = 0
@@ -144,14 +144,15 @@ CREATE TABLE iam_schema_version (
 
 -- block: iam_active_entity
 -- create-if-missing: SELECT id, domain_id, kind, name, name_key, status_id FROM iam_active_entity WHERE 1 = 0
--- The one view every registry lookup goes through (decision 34): the entity and its domain must both be active.
+-- The one view every registry lookup goes through (decision 34): the entity must be active, and so must its
+-- domain. A domain row has no domain above it, so it only has to be active itself.
 CREATE VIEW iam_active_entity AS
 SELECT e.id, e.domain_id, e.kind, e.name, e.name_key, e.status_id
 FROM iam_entity e
-JOIN iam_domain d ON d.id = e.domain_id
 JOIN iam_status es ON es.id = e.status_id
-JOIN iam_status ds ON ds.id = d.status_id
-WHERE es.name = 'active' AND ds.name = 'active';
+LEFT JOIN iam_entity d ON d.id = e.domain_id AND d.kind = 'domain'
+LEFT JOIN iam_status ds ON ds.id = d.status_id
+WHERE es.name = 'active' AND (e.kind = 'domain' OR ds.name = 'active');
 
 -- block: iam_status_active
 -- run-if-empty: SELECT id FROM iam_status WHERE name = 'active'
