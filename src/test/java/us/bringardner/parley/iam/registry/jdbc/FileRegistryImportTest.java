@@ -168,14 +168,26 @@ class FileRegistryImportTest {
 	@Test
 	void aSourceThatCantBeUsedChangesNothingAndSaysEverythingWrong() throws Exception {
 		UserRegistry source = source(
-				"alice , pw , read , ",
-				"bob@example.com , pw , , groups=staff@other.org");
+				"alice , pw , read , ");
 
 		IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> new FileRegistryImport(source, null).load(database.pool()));
 		assertTrue(e.getMessage().contains("nothing was changed"));
 		assertTrue(e.getMessage().contains("alice has no @domain and no default domain was given"), e.getMessage());
-		assertTrue(e.getMessage().contains("bob@example.com is in staff@other.org, which is in another domain"), e.getMessage());
 		assertThrows(SQLException.class, () -> database.count("SELECT COUNT(*) FROM iam_entity"), "the database was not even opened");
+	}
+
+	@Test
+	void aMembershipAcrossDomainsIsLeftOutAndSaid() throws Exception {
+		FileRegistryImport.Report report = load(null,
+				"bob@example.com , pw , , groups=staff@example.com;support@other.org",
+				"carol@other.org , pw , , groups=support@other.org");
+
+		assertEquals(2, report.getGroups(), "the group of the other domain is still made");
+		assertEquals(1, report.getNotes().size());
+		assertEquals("bob@example.com was not added to support@other.org: a group holds members of its own domain only", report.getNotes().get(0));
+		ParleyPrincipal bob = login("bob@example.com", "pw");
+		assertEquals(new TreeSet<>(Arrays.asList("staff@example.com")), names(users.findDirectGroups(bob)));
+		assertEquals(new TreeSet<>(Arrays.asList("support@other.org")), names(users.findDirectGroups(login("carol@other.org", "pw"))));
 	}
 
 	@Test

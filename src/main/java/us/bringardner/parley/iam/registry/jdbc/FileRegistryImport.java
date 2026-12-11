@@ -57,7 +57,8 @@ import us.bringardner.parley.iam.permission.BasicParleyPermission;
  * <ol>
  * <li>Every domain the source has is a domain, and so is every {@code @domain} on a user or group name. A name with no
  * {@code @domain} is in the default domain, which must then be given (decision 133).</li>
- * <li>Every group the source has, and every group a user is directly in, is a group, with its members.</li>
+ * <li>Every group the source has, and every group a user is directly in, is a group, with its members. A member from
+ * another domain than its group is left out and named in the report (decision 135).</li>
  * <li>A permission a user holds for the whole server is a grant to that user. One for a single resource can't be kept
  * and stops the import.</li>
  * <li>Attributes are copied; a user that is switched off stays switched off.</li>
@@ -275,11 +276,13 @@ public final class FileRegistryImport {
 			user(plan, p, report);
 		}
 		for (UserItem u : plan.users.values()) {
-			for (String g : u.groups) {
-				String domainOfGroup = g.substring(g.lastIndexOf('@') + 1);
-				String domainOfUser = u.full.substring(u.full.lastIndexOf('@') + 1);
-				if (!Db.key(domainOfGroup).equals(Db.key(domainOfUser))) {
-					plan.problems.add(u.full + " is in " + g + ", which is in another domain");
+			// a group holds members of its own domain only (decision 127): another domain's member is left out, and said so
+			String domainOfUser = u.full.substring(u.full.lastIndexOf('@') + 1);
+			for (java.util.Iterator<String> it = u.groups.iterator(); it.hasNext();) {
+				String g = it.next();
+				if (!Db.key(g.substring(g.lastIndexOf('@') + 1)).equals(Db.key(domainOfUser))) {
+					it.remove();
+					report.notes.add(u.full + " was not added to " + g + ": a group holds members of its own domain only");
 				}
 			}
 		}
