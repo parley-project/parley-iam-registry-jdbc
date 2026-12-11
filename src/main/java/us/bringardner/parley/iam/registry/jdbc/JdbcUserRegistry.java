@@ -79,9 +79,9 @@ import us.bringardner.parley.iam.principal.BasicParleyPrincipal;
  * Who may change the domain: an active user of it who holds {@code admin}, directly or through a
  * group ({@link #canModify}); {@link #apply(ParleyPrincipal, PrincipalChanges)} makes the whole
  * change set or, for anyone else, none of it. The grants table keeps plain permission names, so
- * there is no authority over one group alone. The single-step methods and
- * {@link #apply(PrincipalChanges)} are setup methods that don't check who is asking (the first
- * administrator is made that way).
+ * there is no authority over one group alone. The application changes the domain as
+ * {@link UserRegistry#SUPER_USER}; {@code apply} is the only way to change it. The single-step
+ * methods are protected and don't check who is asking; they are what {@code apply} is made of.
  * <p>
  * Passwords that come in are copied by the change set and wiped by it; the callers' arrays are
  * wiped here too.
@@ -570,6 +570,9 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 		if (principal == null) {
 			return false;
 		}
+		if (UserRegistry.isSuperUser(principal)) {
+			return true;
+		}
 		Requester asker = Requester.withoutAddress("registry")
 				.loggedIn(AuthenticationResult.authenticated(principal, "registry"));
 		AuthorizationResult result = checkPermission(asker, new BasicParleyPermission(StandardPermissions.ADMIN, null), null);
@@ -592,12 +595,11 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 		if (!canModify(principal)) {
 			return false;
 		}
-		apply(changes);
+		applyAll(changes);
 		return true;
 	}
 
-
-	public void apply(PrincipalChanges changes) throws UserRegistryUnavailableException {
+	private void applyAll(PrincipalChanges changes) throws UserRegistryUnavailableException {
 		if (changes == null || changes.isEmpty()) {
 			return;
 		}
@@ -606,9 +608,11 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 			for (PrincipalChanges.Step step : changes.getSteps()) {
 				switch (step.getAction()) {
 				case CREATE_USER:
+					checkNotReserved(step.getName());
 					mine.createUser(step.getName());
 					break;
 				case CREATE_GROUP:
+					checkNotReserved(step.getName());
 					mine.createGroup(step.getName());
 					break;
 				case DELETE:
@@ -648,6 +652,12 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 		}
 	}
 
+	private static void checkNotReserved(String name) {
+		if (name != null && name.trim().equalsIgnoreCase(UserRegistry.SUPER_USER.getName())) {
+			throw new IllegalArgumentException("That name is reserved for the application: " + name);
+		}
+	}
+
 	private static String serverWide(ParleyPermission permission) {
 		if (permission == null || permission.getResourceId() != null) {
 			throw new IllegalArgumentException(
@@ -670,13 +680,13 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 		});
 	}
 
-	public ParleyPrincipal createUser(String name) throws UserRegistryUnavailableException {
-		apply(new PrincipalChanges().createUser(name));
+	protected ParleyPrincipal createUser(String name) throws UserRegistryUnavailableException {
+		applyAll(new PrincipalChanges().createUser(name));
 		return refreshed(name);
 	}
 
-	public ParleyPrincipal createGroup(String name) throws UserRegistryUnavailableException {
-		apply(new PrincipalChanges().createGroup(name));
+	protected ParleyPrincipal createGroup(String name) throws UserRegistryUnavailableException {
+		applyAll(new PrincipalChanges().createGroup(name));
 		return refreshed(name);
 	}
 
@@ -694,19 +704,19 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 		return name;
 	}
 
-	public boolean deletePrincipal(ParleyPrincipal principal) throws UserRegistryUnavailableException {
+	protected boolean deletePrincipal(ParleyPrincipal principal) throws UserRegistryUnavailableException {
 		String name = nameOf(principal);
 		if (name == null) {
 			return false;
 		}
-		apply(new PrincipalChanges().delete(name));
+		applyAll(new PrincipalChanges().delete(name));
 		return true;
 	}
 
-	public ParleyPrincipal setAttribute(ParleyPrincipal principal, String name, String value)
+	protected ParleyPrincipal setAttribute(ParleyPrincipal principal, String name, String value)
 			throws UserRegistryUnavailableException {
 		String holder = requireName(principal);
-		apply(new PrincipalChanges().setAttribute(holder, name, value));
+		applyAll(new PrincipalChanges().setAttribute(holder, name, value));
 		return refreshed(holder);
 	}
 
@@ -726,35 +736,35 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 		});
 	}
 
-	public boolean addMember(ParleyPrincipal group, ParleyPrincipal member) throws UserRegistryUnavailableException {
+	protected boolean addMember(ParleyPrincipal group, ParleyPrincipal member) throws UserRegistryUnavailableException {
 		String groupName = requireName(group);
 		String memberName = requireName(member);
 		if (isMember(group, member)) {
 			return false;
 		}
-		apply(new PrincipalChanges().addMember(groupName, memberName));
+		applyAll(new PrincipalChanges().addMember(groupName, memberName));
 		return true;
 	}
 
-	public boolean removeMember(ParleyPrincipal group, ParleyPrincipal member) throws UserRegistryUnavailableException {
+	protected boolean removeMember(ParleyPrincipal group, ParleyPrincipal member) throws UserRegistryUnavailableException {
 		String groupName = requireName(group);
 		String memberName = requireName(member);
 		if (!isMember(group, member)) {
 			return false;
 		}
-		apply(new PrincipalChanges().removeMember(groupName, memberName));
+		applyAll(new PrincipalChanges().removeMember(groupName, memberName));
 		return true;
 	}
 
-	public void setPassword(ParleyPrincipal user, char[] password) throws UserRegistryUnavailableException {
+	protected void setPassword(ParleyPrincipal user, char[] password) throws UserRegistryUnavailableException {
 		String name = requireName(user);
-		apply(new PrincipalChanges().setPassword(name, password));
+		applyAll(new PrincipalChanges().setPassword(name, password));
 		if (password != null) {
 			java.util.Arrays.fill(password, '\0');
 		}
 	}
 
-	public boolean removePassword(ParleyPrincipal user) throws UserRegistryUnavailableException {
+	protected boolean removePassword(ParleyPrincipal user) throws UserRegistryUnavailableException {
 		String name = requireName(user);
 		boolean had = db.read(con -> {
 			try (PreparedStatement ps = con.prepareStatement(
@@ -766,31 +776,31 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 				}
 			}
 		});
-		apply(new PrincipalChanges().removePassword(name));
+		applyAll(new PrincipalChanges().removePassword(name));
 		return had;
 	}
 
-	public void setEnabled(ParleyPrincipal user, boolean enabled) throws UserRegistryUnavailableException {
-		apply(new PrincipalChanges().setEnabled(requireName(user), enabled));
+	protected void setEnabled(ParleyPrincipal user, boolean enabled) throws UserRegistryUnavailableException {
+		applyAll(new PrincipalChanges().setEnabled(requireName(user), enabled));
 	}
 
-	public boolean grant(ParleyPrincipal holder, ParleyPermission permission) throws UserRegistryUnavailableException {
+	protected boolean grant(ParleyPrincipal holder, ParleyPermission permission) throws UserRegistryUnavailableException {
 		String name = serverWide(permission);
 		String who = requireName(holder);
 		if (holds(holder, name)) {
 			return false;
 		}
-		apply(new PrincipalChanges().grant(who, permission));
+		applyAll(new PrincipalChanges().grant(who, permission));
 		return true;
 	}
 
-	public boolean revoke(ParleyPrincipal holder, ParleyPermission permission) throws UserRegistryUnavailableException {
+	protected boolean revoke(ParleyPrincipal holder, ParleyPermission permission) throws UserRegistryUnavailableException {
 		String name = serverWide(permission);
 		String who = requireName(holder);
 		if (!holds(holder, name)) {
 			return false;
 		}
-		apply(new PrincipalChanges().revoke(who, permission));
+		applyAll(new PrincipalChanges().revoke(who, permission));
 		return true;
 	}
 

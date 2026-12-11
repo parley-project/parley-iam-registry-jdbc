@@ -92,7 +92,7 @@ class JdbcUserRegistryInitializeTest {
 		makeDomain(); // the tables were made by the first try
 		try (JdbcUserRegistry users = new JdbcUserRegistry()) {
 			users.initialize(PREFIX);
-			users.apply(new PrincipalChanges().createUser("Alice"));
+			users.apply(UserRegistry.SUPER_USER, new PrincipalChanges().createUser("Alice"));
 			assertNotNull(users.findPrincipal("alice"));
 		}
 	}
@@ -105,7 +105,7 @@ class JdbcUserRegistryInitializeTest {
 		makeDomain();
 		try (JdbcUserRegistry users = new JdbcUserRegistry()) {
 			users.initialize(PREFIX);
-			users.apply(new PrincipalChanges().createUser("bob"));
+			users.apply(UserRegistry.SUPER_USER, new PrincipalChanges().createUser("bob"));
 			assertNotNull(users.findPrincipal("bob"));
 		}
 		try (JdbcUserRegistry users = new JdbcUserRegistry()) {

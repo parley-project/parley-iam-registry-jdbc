@@ -28,6 +28,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.PrintWriter;
@@ -168,7 +170,7 @@ class JdbcUserRegistryTest {
 		users = new JdbcUserRegistry(registry, "example.com");
 		// one user and one group to start from
 		PrincipalChanges start = new PrincipalChanges().createUser("Alice").createGroup("staff").addMember("staff", "alice");
-		users.apply(start);
+		users.apply(UserRegistry.SUPER_USER, start);
 	}
 
 	@AfterEach
@@ -350,12 +352,12 @@ class JdbcUserRegistryTest {
 	void aChangeSetIsAllOrNothingAndWipesNothingOfTheCallers() throws Exception {
 		PrincipalChanges changes = new PrincipalChanges().createUser("bob").setPassword("bob", "pw".toCharArray())
 				.addMember("staff", "bob").addMember("nogroup", "bob");
-		assertThrows(IllegalArgumentException.class, () -> users.apply(changes));
+		assertThrows(IllegalArgumentException.class, () -> users.apply(UserRegistry.SUPER_USER, changes));
 		changes.clear();
 		assertEquals(null, users.findPrincipal("bob"));
 		PrincipalChanges good = new PrincipalChanges().createUser("bob").setPassword("bob", "pw".toCharArray())
 				.addMember("staff", "bob").grant("bob", perm("mail.admin")).setAttribute("bob", "mail", "b@x");
-		users.apply(good);
+		users.apply(UserRegistry.SUPER_USER, good);
 		good.clear();
 		ParleyPrincipal bob = users.findPrincipal("bob");
 		assertEquals(2, users.findMembers(users.findPrincipal("staff")).size());
@@ -363,8 +365,8 @@ class JdbcUserRegistryTest {
 		assertEquals(1, users.findGrants(bob).size());
 		assertEquals(AuthenticationResult.Status.AUTHENTICATED,
 				users.authenticate(new PasswordCredential("bob", "pw".toCharArray(), REQUESTER)).getStatus());
-		users.apply(new PrincipalChanges());
-		users.apply(null);
+		users.apply(UserRegistry.SUPER_USER, new PrincipalChanges());
+		assertThrows(IllegalArgumentException.class, () -> users.apply(UserRegistry.SUPER_USER, null));
 	}
 
 	@Test
@@ -409,6 +411,18 @@ class JdbcUserRegistryTest {
 		assertEquals(AuthorizationResult.Status.UNAVAILABLE,
 				users.checkPermission(loggedIn(alice), perm("mail.read"), null).getStatus());
 		broken.set(Boolean.FALSE);
+	}
+
+	@Test
+	void theSuperUserChangesTheDomainAndIsNeverStored() throws Exception {
+		assertTrue(users.canModify(UserRegistry.SUPER_USER));
+		assertFalse(users.apply(null, new PrincipalChanges().createUser("nobody")), "null is nobody");
+		assertNull(users.findPrincipal("nobody"));
+		assertTrue(users.apply(UserRegistry.SUPER_USER, new PrincipalChanges().createUser("sue")));
+		assertNotNull(users.findPrincipal("sue"));
+		assertNull(users.findPrincipal(UserRegistry.SUPER_USER.getName()));
+		assertThrows(IllegalArgumentException.class, () -> users.apply(UserRegistry.SUPER_USER,
+				new PrincipalChanges().createUser(UserRegistry.SUPER_USER.getName())));
 	}
 
 	@Test
