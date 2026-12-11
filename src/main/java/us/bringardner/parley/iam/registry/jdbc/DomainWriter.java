@@ -55,6 +55,10 @@ import us.bringardner.parley.iam.domain.DomainChanges.Step;
 final class DomainWriter {
 
 	static final String PRIMARY_GROUP = "primary_group";
+	/** The width of iam_attribute.name: room for alias. plus the longest address (254), with a margin */
+	static final int MAX_ATTRIBUTE_NAME = 320;
+	/** The width of iam_attribute.attribute_value */
+	static final int MAX_ATTRIBUTE_VALUE = 4000;
 
 	private final Db db;
 	private final String domainId;
@@ -213,11 +217,11 @@ final class DomainWriter {
 	}
 
 	private void setAttribute(Connection con, Row row, String attribute, String value) throws SQLException {
-		if (attribute.length() > 128) {
-			throw new IllegalArgumentException("The attribute name is longer than 128 characters");
+		if (attribute.length() > MAX_ATTRIBUTE_NAME) {
+			throw new IllegalArgumentException("The attribute name is longer than " + MAX_ATTRIBUTE_NAME + " characters");
 		}
-		if (value != null && value.length() > 512) {
-			throw new IllegalArgumentException("The attribute value is longer than 512 characters");
+		if (value != null && value.length() > MAX_ATTRIBUTE_VALUE) {
+			throw new IllegalArgumentException("The attribute value is longer than " + MAX_ATTRIBUTE_VALUE + " characters");
 		}
 		String stored = value;
 		if (PRIMARY_GROUP.equals(attribute)) {

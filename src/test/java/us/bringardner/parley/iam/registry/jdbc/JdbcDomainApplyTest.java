@@ -329,7 +329,29 @@ class JdbcDomainApplyTest {
 		assertEquals(1, domain.findByAttribute("gid", "20").size());
 		apply(new DomainChanges().setAttribute("alice", "uid", null));
 		assertFalse(user("alice").getAttributes().containsKey("uid"));
-		assertThrows(IllegalArgumentException.class, () -> apply(new DomainChanges().setAttribute("alice", "a", new String(new char[600]).replace('\0', 'x'))));
+		assertThrows(IllegalArgumentException.class, () -> apply(new DomainChanges().setAttribute("alice", "a", repeat('x', 4001))));
+	}
+
+	@Test
+	void attributesTakeALongAliasNameAndALongValue() throws Exception {
+		// an alias is alias.<address>: the longest address is 254 characters
+		String alias = "alias." + repeat('a', 64) + "@" + repeat('b', 189);
+		String value = repeat('v', 4000);
+		apply(new DomainChanges().setAttribute("alice", alias, "true").setAttribute("alice", "big", value));
+		assertEquals("true", user("alice").getAttributes().get(alias));
+		assertEquals(value, user("alice").getAttributes().get("big"));
+		assertEquals(1, domain.findByAttribute(alias, "true").size());
+		assertEquals(1, domain.findByAttribute("big", value).size());
+		apply(new DomainChanges().setAttribute("alice", alias, null).setAttribute("alice", "big", null));
+		assertTrue(user("alice").getAttributes().isEmpty());
+		assertEquals(320, DomainWriter.MAX_ATTRIBUTE_NAME);
+		assertThrows(IllegalArgumentException.class, () -> apply(new DomainChanges().setAttribute("alice", repeat('n', 321), "x")));
+		apply(new DomainChanges().setAttribute("alice", repeat('n', 320), "x"));
+		assertEquals("x", user("alice").getAttributes().get(repeat('n', 320)));
+	}
+
+	private static String repeat(char c, int count) {
+		return new String(new char[count]).replace('\0', c);
 	}
 
 	@Test

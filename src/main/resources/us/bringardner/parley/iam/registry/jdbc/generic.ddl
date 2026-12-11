@@ -91,15 +91,17 @@ CREATE TABLE iam_membership (
 CREATE INDEX iam_membership_group_idx ON iam_membership (domain_id, group_id);
 
 -- block: iam_attribute
+-- name holds data as well (alias.<address>), so it is wide; the value is as wide as a credential value.
+-- Only the name is indexed: with a value this wide a (name, value) key would pass MySQL's 3072-byte key limit.
 -- create-if-missing: SELECT entity_id, name, attribute_value FROM iam_attribute WHERE 1 = 0
 CREATE TABLE iam_attribute (
 	entity_id VARCHAR(36) NOT NULL,
-	name VARCHAR(128) NOT NULL,
-	attribute_value VARCHAR(512) NOT NULL,
+	name VARCHAR(320) NOT NULL,
+	attribute_value VARCHAR(4000) NOT NULL,
 	CONSTRAINT iam_attribute_pk PRIMARY KEY (entity_id, name),
 	CONSTRAINT iam_attribute_entity_fk FOREIGN KEY (entity_id) REFERENCES iam_entity (id)
 );
-CREATE INDEX iam_attribute_lookup_idx ON iam_attribute (name, attribute_value);
+CREATE INDEX iam_attribute_name_idx ON iam_attribute (name);
 
 -- block: iam_credential
 -- create-if-missing: SELECT id, user_id, user_kind, credential_type, label, credential_value, lookup_key, created, expires, last_used FROM iam_credential WHERE 1 = 0
