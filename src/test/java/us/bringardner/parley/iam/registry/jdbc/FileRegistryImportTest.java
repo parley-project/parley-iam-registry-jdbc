@@ -45,6 +45,7 @@ import us.bringardner.parley.iam.ParleyPermission;
 import us.bringardner.parley.iam.ParleyPrincipal;
 import us.bringardner.parley.iam.Requester;
 import us.bringardner.parley.iam.UserRegistry;
+import us.bringardner.parley.net.server.FileUserRegistry;
 import us.bringardner.parley.iam.credential.PasswordCredential;
 
 /** Moving a FileUserRegistry file into the database */
@@ -69,8 +70,17 @@ class FileRegistryImportTest {
 		}
 	}
 
+	/** The registry of a user file, read as the file registry reads it (nothing is written to a file) */
+	private static UserRegistry source(String... lines) {
+		return new FileUserRegistry() {
+			{
+				load(Arrays.asList(lines));
+			}
+		};
+	}
+
 	private FileRegistryImport.Report load(String domain, String... lines) throws Exception {
-		FileRegistryImport.Report report = new FileRegistryImport(database.pool(), domain).load(Arrays.asList(lines));
+		FileRegistryImport.Report report = new FileRegistryImport(source(lines), domain).load(database.pool());
 		users = new JdbcUserRegistry(database.pool(), domain, null, false);
 		return report;
 	}
@@ -156,18 +166,33 @@ class FileRegistryImportTest {
 	}
 
 	@Test
-	void aFileThatCantBeUsedChangesNothingAndSaysEverythingWrong() throws Exception {
-		List<String> lines = Arrays.asList(
+	void aSourceThatCantBeUsedChangesNothingAndSaysEverythingWrong() throws Exception {
+		UserRegistry source = source(
 				"alice , pw , read , ",
-				"bob@example.com , pw , , groups=staff@other.org",
-				"bob@example.com , pw , , ");
+				"bob@example.com , pw , , groups=staff@other.org");
 
-		IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> new FileRegistryImport(database.pool(), null).load(lines));
+		IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> new FileRegistryImport(source, null).load(database.pool()));
 		assertTrue(e.getMessage().contains("nothing was changed"));
-		assertTrue(e.getMessage().contains("line 1: alice has no @domain and no default domain was given"), e.getMessage());
-		assertTrue(e.getMessage().contains("line 3: bob@example.com is in the file twice"), e.getMessage());
-		assertTrue(e.getMessage().contains("is in staff@other.org, which is in another domain"), e.getMessage());
+		assertTrue(e.getMessage().contains("alice has no @domain and no default domain was given"), e.getMessage());
+		assertTrue(e.getMessage().contains("bob@example.com is in staff@other.org, which is in another domain"), e.getMessage());
 		assertThrows(SQLException.class, () -> database.count("SELECT COUNT(*) FROM iam_entity"), "the database was not even opened");
+	}
+
+	@Test
+	void aPermissionForOneResourceCantBeKept() throws Exception {
+		UserRegistry source = new FileUserRegistry() {
+			{
+				load(Arrays.asList("alice@example.com , pw , read , "));
+			}
+
+			@Override
+			public java.util.Set<ParleyPermission> findGrants(ParleyPrincipal principal) {
+				return java.util.Collections.singleton(new us.bringardner.parley.iam.permission.BasicParleyPermission("read", us.bringardner.parley.iam.EntityId.random()));
+			}
+		};
+
+		IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> new FileRegistryImport(source, null).check());
+		assertTrue(e.getMessage().contains("alice@example.com holds read for one resource"), e.getMessage());
 	}
 
 	@Test
@@ -175,17 +200,17 @@ class FileRegistryImportTest {
 		load(null, "alice@example.com , pw , read , ");
 		int before = database.count("SELECT COUNT(*) FROM iam_entity");
 
-		IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
-				() -> new FileRegistryImport(database.pool(), null).load(Arrays.asList("zed@example.com , pw , read , ", "alice@example.com , pw , read , ")));
+		UserRegistry again = source("zed@example.com , pw , read , ", "alice@example.com , pw , read , ");
+		IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> new FileRegistryImport(again, null).load(database.pool()));
 		assertTrue(e.getMessage().contains("example.com"), e.getMessage());
 		assertEquals(before, database.count("SELECT COUNT(*) FROM iam_entity"), "nothing of the second run was kept");
 		assertNotNull(login("alice@example.com", "pw"));
 	}
 
 	@Test
-	void checkReadsTheFileWithoutADatabase() {
-		FileRegistryImport.Report report = FileRegistryImport.check(
-				Arrays.asList("a@x.com , pw , , ", "b@x.com , {PBKDF2}1:a:b , , groups=g@x.com"), null);
+	void checkReadsTheSourceWithoutADatabase() throws Exception {
+		FileRegistryImport.Report report = new FileRegistryImport(
+				source("a@x.com , pw , , ", "b@x.com , {PBKDF2}1:a:b , , groups=g@x.com"), null).check();
 
 		assertEquals(1, report.getDomains());
 		assertEquals(1, report.getGroups());

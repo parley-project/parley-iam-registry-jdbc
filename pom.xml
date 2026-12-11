@@ -45,6 +45,13 @@
 			<artifactId>parley-files-jdbc</artifactId>
 			<version>${project.version}</version>
 		</dependency>
+		<!-- Only the tests of FileRegistryImport read a user file with it; the importer itself finds it by name -->
+		<dependency>
+			<groupId>us.bringardner.parley</groupId>
+			<artifactId>parley-net</artifactId>
+			<version>${project.version}</version>
+			<scope>test</scope>
+		</dependency>
 		<dependency>
 			<groupId>org.junit.jupiter</groupId>
 			<artifactId>junit-jupiter</artifactId>

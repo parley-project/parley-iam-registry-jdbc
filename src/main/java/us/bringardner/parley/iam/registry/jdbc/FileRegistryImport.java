@@ -25,9 +25,6 @@
 package us.bringardner.parley.iam.registry.jdbc;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Paths;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -40,43 +37,47 @@ import us.bringardner.parley.files.credentials.CredentialRequest;
 import us.bringardner.parley.files.credentials.Credentials;
 import us.bringardner.parley.files.jdbcfile.pool.ConnectionPool;
 import us.bringardner.parley.files.jdbcfile.pool.ConnectionPools;
+import us.bringardner.parley.iam.ParleyPermission;
+import us.bringardner.parley.iam.ParleyPrincipal;
 import us.bringardner.parley.iam.PrincipalChanges;
 import us.bringardner.parley.iam.ScramCredentials;
+import us.bringardner.parley.iam.StoredCredential;
+import us.bringardner.parley.iam.StoredCredentialType;
+import us.bringardner.parley.iam.UserRegistry;
 import us.bringardner.parley.iam.UserRegistryUnavailableException;
 import us.bringardner.parley.iam.permission.BasicParleyPermission;
 
 /**
- * Reads a user file of {@code FileUserRegistry} (parley-net) into the database of a {@link JdbcUserRegistry}, once, to
- * move to the database (decision 132). It reads the file's format itself, so it needs nothing from parley-net.
+ * Copies the users, groups and domains of any {@link UserRegistry}, such as the {@code FileUserRegistry} of parley-net,
+ * into the database of a {@link JdbcUserRegistry}, once, to move to the database (decision 134). It reads the source
+ * only through the {@link UserRegistry} interface, so it knows nothing of the file's format and needs nothing from
+ * parley-net.
  * <p>
- * What the file becomes:
+ * What the source becomes:
  * <ol>
- * <li>Every {@code domain:} line is a domain, and so is every {@code @domain} on a user or group name. A name with no
+ * <li>Every domain the source has is a domain, and so is every {@code @domain} on a user or group name. A name with no
  * {@code @domain} is in the default domain, which must then be given (decision 133).</li>
- * <li>Every {@code group:} line, and every group a user's {@code groups=} names, is a group; a user's {@code groups=}
- * makes it a member. A group and its members must be in one domain.</li>
- * <li>The permissions of a user line are grants to that user, for the whole server.</li>
- * <li>The other {@code key=val} entries are attributes; {@code enabled=false} switches the user off.</li>
- * <li>A plain text password is made into a password value, as {@code apply} does. A {@code {SCRAM-SHA-256}} value is
- * stored as it is, so the user keeps the password. A password with only a {@code {PBKDF2}} hash can't become one (the
- * password can't be recovered), so that user has no password until one is set; the report names them.</li>
+ * <li>Every group the source has, and every group a user is directly in, is a group, with its members.</li>
+ * <li>A permission a user holds for the whole server is a grant to that user. One for a single resource can't be kept
+ * and stops the import.</li>
+ * <li>Attributes are copied; a user that is switched off stays switched off.</li>
+ * <li>A user whose password the source keeps in plain text gets a password value made from it, as {@code apply}
+ * does. A user whose source holds SCRAM-SHA-256 credentials keeps them as they are, so the password is kept (decision
+ * 132). A user with neither has no password until one is set; the report names them.</li>
  * </ol>
  * Everything is done in one transaction: when anything is wrong nothing is changed. It is meant for a registry with
  * none of these names yet; run again, it stops at the first name that exists.
  * <p>
  * Run it as {@code FileRegistryImport [--domain name] [--pool type] [--user name] [--password secret] [--check] file url}.
- * {@code --check} reads the file and reports, without opening the database. The password may be a
- * {@code @keychain:} style reference.
+ * The source is the {@value #SOURCE_CLASS} reading {@code file}. {@code --check} reads the source and reports, without
+ * opening the database. The password may be a {@code @keychain:} style reference.
  */
 public final class FileRegistryImport {
 
-	private static final String HASH_PREFIX = "{PBKDF2}";
-	private static final String SCRAM_SHA_256_PREFIX = "{SCRAM-SHA-256}";
-	private static final String SCRAM_SHA_1_PREFIX = "{SCRAM-SHA-1}";
-	private static final String GROUPS = "groups";
-	private static final String ENABLED = "enabled";
+	/** The class the program reads the file with; it is found by name so this module needs no dependency on parley-net */
+	public static final String SOURCE_CLASS = "us.bringardner.parley.net.server.FileUserRegistry";
 
-	/** What was read from the file, or what was done with it */
+	/** What was read from the source, or what was done with it */
 	public static final class Report {
 		private int domains;
 		private int groups;
@@ -102,7 +103,7 @@ public final class FileRegistryImport {
 			return passwords;
 		}
 
-		/** @return how many users kept a {@code {SCRAM-SHA-256}} value from the file */
+		/** @return how many users kept SCRAM-SHA-256 credentials from the source */
 		public int getCarriedPasswords() {
 			return carriedPasswords;
 		}
@@ -140,37 +141,53 @@ public final class FileRegistryImport {
 		}
 	}
 
-	/** What the file holds, with every name complete (local@domain) and nothing yet checked against the database */
+	/** What the source holds, with every name complete (local@domain) and nothing yet checked against the database */
 	private static final class Plan {
 		final Map<String, Item> domains = new LinkedHashMap<>();
 		final Map<String, Item> groups = new LinkedHashMap<>();
 		final Map<String, UserItem> users = new LinkedHashMap<>();
+		final List<String> problems = new ArrayList<>();
 	}
 
-	private final ConnectionPool pool;
+	private final UserRegistry source;
 	private final String defaultDomain;
 
 	/**
-	 * @param pool the database; whoever opened it closes it
-	 * @param defaultDomain the domain of a name with no {@code @domain}, or null when the file has none
+	 * @param source the registry to copy from; whoever opened it closes it
+	 * @param defaultDomain the domain of a name with no {@code @domain}, or null when the source has none
 	 */
-	public FileRegistryImport(ConnectionPool pool, String defaultDomain) {
-		this.pool = pool;
+	public FileRegistryImport(UserRegistry source, String defaultDomain) {
+		if (source == null) {
+			throw new IllegalArgumentException("No source registry");
+		}
+		this.source = source;
 		this.defaultDomain = defaultDomain == null || defaultDomain.trim().isEmpty() ? null : defaultDomain.trim();
 	}
 
 	/**
-	 * Put what is in the lines of a user file into the database, making the tables first when they are missing.
+	 * Reads the source and reports what {@link #load} would do, without opening a database.
 	 *
-	 * @param lines the lines of the file
-	 * @return what was done
-	 * @throws IllegalArgumentException when the file has something this can't use, or a name is already in the database;
-	 *         the message says all of it, and nothing was changed
-	 * @throws UserRegistryUnavailableException when the database can't be used
+	 * @throws IllegalArgumentException when the source has something this can't use; the message says all of it
+	 * @throws UserRegistryUnavailableException when the source can't be read
 	 */
-	public Report load(List<String> lines) throws UserRegistryUnavailableException {
+	public Report check() throws UserRegistryUnavailableException {
 		Report report = new Report();
-		Plan plan = parse(lines, defaultDomain, report);
+		read(report);
+		return report;
+	}
+
+	/**
+	 * Copies the source into the database, making the tables first when they are missing.
+	 *
+	 * @param pool the database; whoever opened it closes it
+	 * @return what was done
+	 * @throws IllegalArgumentException when the source has something this can't use, or a name is already in the
+	 *         database; the message says all of it, and nothing was changed
+	 * @throws UserRegistryUnavailableException when the source or the database can't be used
+	 */
+	public Report load(ConnectionPool pool) throws UserRegistryUnavailableException {
+		Report report = new Report();
+		Plan plan = read(report);
 		Db db = new Db(pool, JdbcUserRegistry.MIN_SCRAM_ITERATIONS);
 		db.read(con -> {
 			try {
@@ -193,13 +210,6 @@ public final class FileRegistryImport {
 			}
 			return Boolean.TRUE;
 		});
-		return report;
-	}
-
-	/** @return what the file holds, without opening a database; the same checks as {@link #load} that don't need one */
-	public static Report check(List<String> lines, String defaultDomain) {
-		Report report = new Report();
-		parse(lines, defaultDomain == null || defaultDomain.trim().isEmpty() ? null : defaultDomain.trim(), report);
 		return report;
 	}
 
@@ -245,49 +255,36 @@ public final class FileRegistryImport {
 		return ret;
 	}
 
-	// ------------------------------------------------------------------ reading the file
+	// ------------------------------------------------------------------ reading the source
 
-	private static Plan parse(List<String> lines, String defaultDomain, Report report) {
+	private Plan read(Report report) throws UserRegistryUnavailableException {
 		Plan plan = new Plan();
-		List<String> problems = new ArrayList<>();
-		int number = 0;
-		for (String raw : lines) {
-			number++;
-			String line = raw.trim();
-			if (line.isEmpty() || line.startsWith("#")) {
-				continue;
+		for (ParleyPrincipal d : source.findDomains()) {
+			Item item = domain(plan, d.getName());
+			if (item != null) {
+				copyAttributes(d, item);
 			}
-			try {
-				if (line.startsWith("domain:")) {
-					String[] f = line.substring("domain:".length()).split("[,]", -1);
-					Item d = domain(plan, f[0].trim(), problems, number);
-					if (d != null && f.length > 1) {
-						d.attributes.putAll(parameters(f[1]));
-					}
-				} else if (line.startsWith("group:")) {
-					String[] f = line.substring("group:".length()).split("[,]", -1);
-					Item g = group(plan, f[0].trim(), defaultDomain, problems, number);
-					if (g != null && f.length > 1) {
-						g.attributes.putAll(parameters(f[1]));
-					}
-				} else {
-					user(plan, line, defaultDomain, report, problems, number);
-				}
-			} catch (IllegalArgumentException e) {
-				problems.add("line " + number + ": " + e.getMessage());
+		}
+		for (ParleyPrincipal g : source.findPrincipals("", UserRegistry.Kind.GROUP, 0)) {
+			Item item = group(plan, g.getName());
+			if (item != null) {
+				copyAttributes(g, item);
 			}
+		}
+		for (ParleyPrincipal p : source.findPrincipals("", UserRegistry.Kind.USER, 0)) {
+			user(plan, p, report);
 		}
 		for (UserItem u : plan.users.values()) {
 			for (String g : u.groups) {
 				String domainOfGroup = g.substring(g.lastIndexOf('@') + 1);
 				String domainOfUser = u.full.substring(u.full.lastIndexOf('@') + 1);
 				if (!Db.key(domainOfGroup).equals(Db.key(domainOfUser))) {
-					problems.add(u.full + " is in " + g + ", which is in another domain");
+					plan.problems.add(u.full + " is in " + g + ", which is in another domain");
 				}
 			}
 		}
-		if (!problems.isEmpty()) {
-			throw new IllegalArgumentException("The file can't be used, nothing was changed:\n" + String.join("\n", problems));
+		if (!plan.problems.isEmpty()) {
+			throw new IllegalArgumentException("The source can't be used, nothing was changed:\n" + String.join("\n", plan.problems));
 		}
 		report.domains = plan.domains.size();
 		report.groups = plan.groups.size();
@@ -302,127 +299,93 @@ public final class FileRegistryImport {
 		return plan;
 	}
 
-	/** @return the domain, made when this is the first time it is named; null when the name is no use */
-	private static Item domain(Plan plan, String name, List<String> problems, int line) {
-		if (name.isEmpty()) {
-			return null;
+	private static void copyAttributes(ParleyPrincipal from, Item to) {
+		for (String name : from.getAttributeNames()) {
+			Object value = from.getAttribute(name);
+			if (value != null) {
+				to.attributes.put(name, String.valueOf(value));
+			}
 		}
+	}
+
+	/** @return the domain, made when this is the first time it is named; null when the name is no use */
+	private Item domain(Plan plan, String name) {
 		String problem = Names.problemWithDomainName(name);
 		if (problem != null) {
-			problems.add("line " + line + ": " + problem);
+			plan.problems.add(problem);
 			return null;
 		}
 		return plan.domains.computeIfAbsent(Db.key(name), k -> new Item(name));
 	}
 
 	/** @return the group, made when this is the first time it is named; null when the name is no use */
-	private static Item group(Plan plan, String name, String defaultDomain, List<String> problems, int line) {
-		String full = fullName(plan, name, defaultDomain, problems, line);
+	private Item group(Plan plan, String name) {
+		String full = fullName(plan, name);
 		return full == null ? null : plan.groups.computeIfAbsent(Db.key(full), k -> new Item(full));
 	}
 
 	/** @return local@domain, with the domain made as a domain of the plan; null when the name is no use */
-	private static String fullName(Plan plan, String name, String defaultDomain, List<String> problems, int line) {
+	private String fullName(Plan plan, String name) {
 		Names n = Names.parse(name);
 		if (n == null) {
-			problems.add("line " + line + ": not a name: " + name);
+			plan.problems.add("Not a name: " + name);
 			return null;
 		}
 		String domain = n.domain != null ? n.domain : defaultDomain;
 		if (domain == null) {
-			problems.add("line " + line + ": " + name + " has no @domain and no default domain was given");
+			plan.problems.add(name + " has no @domain and no default domain was given");
 			return null;
 		}
 		String problem = Names.problemWithMemberName(n.local);
 		if (problem != null) {
-			problems.add("line " + line + ": " + problem);
+			plan.problems.add(problem);
 			return null;
 		}
-		if (domain(plan, domain, problems, line) == null) {
+		if (domain(plan, domain) == null) {
 			return null;
 		}
 		return n.local + "@" + domain;
 	}
 
-	private static void user(Plan plan, String line, String defaultDomain, Report report, List<String> problems, int number) {
-		String[] parts = line.split("[,]", -1);
-		if (parts.length < 3) {
-			return; // the file registry ignores such a line too
-		}
-		for (int i = 0; i < parts.length; i++) {
-			parts[i] = parts[i].trim();
-		}
-		String full = fullName(plan, parts[0], defaultDomain, problems, number);
+	private void user(Plan plan, ParleyPrincipal principal, Report report) throws UserRegistryUnavailableException {
+		String full = fullName(plan, principal.getName());
 		if (full == null) {
 			return;
 		}
 		if (plan.users.containsKey(Db.key(full))) {
-			problems.add("line " + number + ": " + full + " is in the file twice");
+			plan.problems.add(full + " is in the source twice");
 			return;
 		}
 		UserItem u = new UserItem(full);
 		plan.users.put(Db.key(full), u);
-		String password = parts[1];
-		if (password.startsWith(HASH_PREFIX)) {
-			String[] fields = password.split(";");
-			boolean sha1 = false;
-			for (int i = 1; i < fields.length; i++) {
-				String f = fields[i].trim();
-				if (f.startsWith(SCRAM_SHA_256_PREFIX)) {
-					ScramCredentials c = ScramCredentials.parse(f.substring(SCRAM_SHA_256_PREFIX.length()));
-					if (c == null) {
-						problems.add("line " + number + ": the SCRAM-SHA-256 value of " + full + " is not valid");
-					} else {
-						u.scram = c.format();
-					}
-				} else if (f.startsWith(SCRAM_SHA_1_PREFIX)) {
-					sha1 = true;
-				}
-			}
-			if (u.scram == null) {
-				report.notes.add(full + " has no password: the file holds only a hash" + (sha1 ? " and SCRAM-SHA-1 values" : "")
-						+ ", which this registry can't use; set a new one");
-			}
-		} else if (!password.isEmpty()) {
-			u.plain = password;
-		}
-		for (String p : parts[2].split("[|]")) {
-			p = p.trim();
-			if (!p.isEmpty()) {
-				u.permissions.add(p);
+		copyAttributes(principal, u);
+		u.enabled = source.isEnabled(principal);
+		for (ParleyPrincipal g : source.findDirectGroups(principal)) {
+			Item group = group(plan, g.getName());
+			if (group != null && !u.groups.contains(group.full)) {
+				u.groups.add(group.full);
 			}
 		}
-		if (parts.length > 3) {
-			for (Map.Entry<String, String> e : parameters(parts[3]).entrySet()) {
-				if (e.getKey().equals(ENABLED)) {
-					u.enabled = !"false".equalsIgnoreCase(e.getValue());
-				} else if (e.getKey().equals(GROUPS)) {
-					for (String g : e.getValue().split(";")) {
-						g = g.trim();
-						if (!g.isEmpty()) {
-							Item group = group(plan, g, defaultDomain, problems, number);
-							if (group != null && !u.groups.contains(group.full)) {
-								u.groups.add(group.full);
-							}
-						}
-					}
-				} else {
-					u.attributes.put(e.getKey(), e.getValue());
-				}
+		for (ParleyPermission p : source.findGrants(principal)) {
+			if (p.getResourceId() != null) {
+				plan.problems.add(full + " holds " + p.getName() + " for one resource, which this registry can't keep");
+			} else {
+				u.permissions.add(p.getName());
 			}
 		}
-	}
-
-	/** Reads {@code key=val|key=val} as the file registry does: an entry that isn't exactly one {@code =} is skipped */
-	private static Map<String, String> parameters(String field) {
-		Map<String, String> ret = new LinkedHashMap<>();
-		for (String a1 : field.split("[|]")) {
-			String[] a2 = a1.split("[=]");
-			if (a2.length == 2) {
-				ret.put(a2[0].trim(), a2[1].trim());
-			}
+		// plain text first: a source that has the password can also derive SCRAM from it, with a salt of its own choosing
+		StoredCredential plain = source.findStoredCredential(principal.getName(), StoredCredentialType.PLAIN_TEXT);
+		if (plain != null && plain.getValue() instanceof String && !((String) plain.getValue()).isEmpty()) {
+			u.plain = (String) plain.getValue();
+			return;
 		}
-		return ret;
+		StoredCredential scram = source.findStoredCredential(principal.getName(), StoredCredentialType.SCRAM_SHA_256);
+		if (scram != null && scram.getValue() instanceof ScramCredentials) {
+			u.scram = ((ScramCredentials) scram.getValue()).format();
+			return;
+		}
+		report.notes.add(full + " has no password: " + (u.enabled ? "the source holds none this registry can use (a hash alone can't be)"
+				: "the user is switched off, and the source gives no password for one") + "; set a new one");
 	}
 
 	// ------------------------------------------------------------------ the program
@@ -460,20 +423,16 @@ public final class FileRegistryImport {
 					+ (check ? "" : " url"));
 			System.exit(2);
 		}
-		List<String> lines = Arrays.asList(new String(Files.readAllBytes(Paths.get(rest.get(0))), StandardCharsets.UTF_8).split("[\n]"));
 		Report report;
-		try {
-			if (check) {
-				report = check(lines, domain);
-			} else {
-				report = run(lines, domain, poolType, rest.get(1), user, password);
-			}
+		try (UserRegistry source = openSource(rest.get(0))) {
+			FileRegistryImport tool = new FileRegistryImport(source, domain);
+			report = check ? tool.check() : run(tool, poolType, rest.get(1), user, password);
 		} catch (IllegalArgumentException e) {
 			System.err.println(e.getMessage());
 			System.exit(1);
 			return;
 		}
-		System.out.println((check ? "The file holds " : "Imported ") + report);
+		System.out.println((check ? "The source holds " : "Imported ") + report);
 		for (String note : report.getNotes()) {
 			System.out.println("Note: " + note);
 		}
@@ -486,7 +445,19 @@ public final class FileRegistryImport {
 		return args[i];
 	}
 
-	private static Report run(List<String> lines, String domain, String poolType, String url, String user, String password)
+	/** The registry that reads this file, made as every registry is: by name, then initialized from the settings */
+	private static UserRegistry openSource(String file) throws IOException {
+		System.setProperty(UserRegistry.PROPERTY_REGISTRY + ".file", file);
+		try {
+			UserRegistry source = (UserRegistry) Class.forName(SOURCE_CLASS).getDeclaredConstructor().newInstance();
+			source.initialize(UserRegistry.DEFAULT_PROPERTY_PREFIX);
+			return source;
+		} catch (ReflectiveOperationException e) {
+			throw new IOException("Can't make " + SOURCE_CLASS + " (is parley-net on the class path?): " + e, e);
+		}
+	}
+
+	private static Report run(FileRegistryImport tool, String poolType, String url, String user, String password)
 			throws IOException, UserRegistryUnavailableException {
 		String secret = null;
 		if (password != null) {
@@ -499,7 +470,7 @@ public final class FileRegistryImport {
 			if (!pool.awaitStart(JdbcUserRegistry.DEFAULT_POOL_START_MS)) {
 				throw new UserRegistryUnavailableException("The connection pool did not start in " + JdbcUserRegistry.DEFAULT_POOL_START_MS + " ms");
 			}
-			return new FileRegistryImport(pool, domain).load(lines);
+			return tool.load(pool);
 		} catch (SQLException e) {
 			throw new UserRegistryUnavailableException("Can't open the database " + url + ": " + e.getMessage(), e);
 		} catch (InterruptedException e) {
