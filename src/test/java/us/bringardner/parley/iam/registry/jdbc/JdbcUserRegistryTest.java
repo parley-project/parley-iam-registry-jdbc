@@ -240,21 +240,6 @@ class JdbcUserRegistryTest {
 	}
 
 	@Test
-	void anImportedPasswordValueKeepsThePasswordItCameFrom() throws Exception {
-		fill();
-		ScramCredentials value = ScramPassword.create("imported".toCharArray());
-		assertTrue(users.importPassword(UserRegistry.SUPER_USER, "bob@example.com", value));
-		assertNotNull(login("bob@example.com", "imported"));
-		assertEquals(value.format(), ((ScramCredentials) users.findStoredCredential("bob@example.com", StoredCredentialType.SCRAM_SHA_256).getValue()).format());
-
-		assertThrows(IllegalArgumentException.class, () -> users.importPassword(UserRegistry.SUPER_USER, "staff@example.com", value), "a group has no password");
-		assertThrows(IllegalArgumentException.class, () -> users.importPassword(UserRegistry.SUPER_USER, "nobody@example.com", value));
-		ParleyPrincipal bob = users.findPrincipal("bob@example.com");
-		assertFalse(users.importPassword(bob, "bob@example.com", value), "only an administrator imports");
-		assertFalse(users.importPassword(null, "bob@example.com", value));
-	}
-
-	@Test
 	void whatLoginMethodsAreOfferedIsWhatEveryDomainAllows() throws Exception {
 		assertTrue(users.supports(ProofCredential.class, StoredCredentialType.SCRAM_SHA_256), "no domain yet: the registry's setting");
 		assertFalse(users.supports(PasswordCredential.class, null), "plain is not in the default mechanisms");

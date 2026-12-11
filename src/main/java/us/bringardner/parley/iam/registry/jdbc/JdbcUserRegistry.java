@@ -38,7 +38,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 
 import javax.sql.DataSource;
@@ -896,38 +895,6 @@ public class JdbcUserRegistry extends BaseObject implements UserRegistry {
 			for (PrincipalChanges.Step step : changes.getSteps()) {
 				writer.run(con, step);
 			}
-			return Boolean.TRUE;
-		});
-		return true;
-	}
-
-	/**
-	 * Give a user the password value it already has somewhere else, for example one read from another registry, so the
-	 * user keeps the password without anyone knowing it. A set of changes can only set a password from its plain text,
-	 * so this is how an existing value comes in. It replaces the user's password value, and needs the same authority as
-	 * any other change by an administrator ({@link #canModify}).
-	 *
-	 * @param principal who makes the change
-	 * @param user the name of a user of this registry
-	 * @param value the stored value
-	 * @return true when it was stored; false when the principal may not
-	 * @throws IllegalArgumentException when there is no such user
-	 * @throws UserRegistryUnavailableException when the store can't be changed now
-	 */
-	public boolean importPassword(ParleyPrincipal principal, String user, ScramCredentials value)
-			throws UserRegistryUnavailableException {
-		Objects.requireNonNull(user, "user");
-		Objects.requireNonNull(value, "value");
-		if (!canModify(principal)) {
-			return false;
-		}
-		String text = value.format();
-		db().write(con -> {
-			Row row = writer.find(con, user);
-			if (row == null || !row.isUser()) {
-				throw new IllegalArgumentException("There is no user named " + user);
-			}
-			writer.setStoredPassword(con, row, text);
 			return Boolean.TRUE;
 		});
 		return true;
