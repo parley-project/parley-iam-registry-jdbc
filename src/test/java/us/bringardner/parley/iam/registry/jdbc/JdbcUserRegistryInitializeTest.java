@@ -24,89 +24,76 @@
  */
 package us.bringardner.parley.iam.registry.jdbc;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
-import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.SQLException;
-import java.sql.Statement;
-import java.util.UUID;
+import java.util.Arrays;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import us.bringardner.parley.iam.PrincipalChanges;
+import us.bringardner.parley.iam.StoredCredentialType;
 import us.bringardner.parley.iam.UserRegistry;
+import us.bringardner.parley.iam.credential.PasswordCredential;
+import us.bringardner.parley.iam.credential.ProofCredential;
 
 /** A registry made with its no-argument constructor and started from the settings. */
 class JdbcUserRegistryInitializeTest {
 
 	private static final String PREFIX = "parley.test.jdbcreg";
-	private static final String[] NAMES = { PREFIX + ".url", PREFIX + ".user", PREFIX + ".domain", "parley.iam.registry.url",
-			"parley.iam.registry.user", "parley.iam.registry.domain" };
+	private static final String[] SETTINGS = { "url", "user", "domain", "mechanisms", "scramIterations" };
 
-	private String url;
-	private Connection con;
+	private TestDb database;
 
 	@BeforeEach
 	void open() throws SQLException {
-		url = "jdbc:hsqldb:mem:init" + UUID.randomUUID().toString().replace("-", "");
-		con = DriverManager.getConnection(url, "SA", "");
+		database = new TestDb();
 	}
 
 	@AfterEach
 	void close() throws SQLException {
-		for (String n : NAMES) {
-			System.clearProperty(n);
+		for (String name : SETTINGS) {
+			System.clearProperty(PREFIX + "." + name);
+			System.clearProperty("parley.iam.registry." + name);
 		}
-		try (Statement st = con.createStatement()) {
-			st.executeUpdate("SHUTDOWN");
-		}
-		con.close();
+		database.close();
 	}
 
 	private void settings(String prefix) {
-		System.setProperty(prefix + ".url", url);
+		System.setProperty(prefix + ".url", database.url());
 		System.setProperty(prefix + ".user", "SA");
 		System.setProperty(prefix + ".domain", "example.com");
-	}
-
-	private void makeDomain() throws SQLException {
-		try (Statement st = con.createStatement()) {
-			st.executeUpdate("INSERT INTO iam_domain (id, name, active_key, status_id) VALUES ('d1', 'Example.com', 'example.com', 1)");
-			st.executeUpdate("INSERT INTO iam_domain_auth_mechanism (domain_id, mechanism) VALUES ('d1', 'scram-sha-256')");
-		}
 	}
 
 	@Test
 	void startsFromItsPrefixAndMakesItsTables() throws Exception {
 		settings(PREFIX);
-		JdbcUserRegistry first = new JdbcUserRegistry();
-		IOException missing = assertThrows(IOException.class, () -> first.initialize(PREFIX), "no such domain yet");
-		assertTrue(missing.getMessage().contains("example.com"), missing.getMessage());
-
-		makeDomain(); // the tables were made by the first try
 		try (JdbcUserRegistry users = new JdbcUserRegistry()) {
 			users.initialize(PREFIX);
-			users.apply(UserRegistry.SUPER_USER, new PrincipalChanges().createUser("Alice"));
+			assertEquals("example.com", users.getDefaultDomain());
+			assertTrue(users.apply(UserRegistry.SUPER_USER, new PrincipalChanges().createDomain("example.com").createUser("Alice")));
 			assertNotNull(users.findPrincipal("alice"));
+			assertEquals(1, database.count("SELECT COUNT(*) FROM iam_schema_version"));
+		}
+		try (JdbcUserRegistry again = new JdbcUserRegistry()) {
+			again.initialize(PREFIX);
+			assertNotNull(again.findPrincipal("alice@example.com"), "the same database, its tables already there");
 		}
 	}
 
 	@Test
 	void theSharedSettingsAreUsedWhenThePrefixHasNone() throws Exception {
 		settings("parley.iam.registry");
-		JdbcUserRegistry made = new JdbcUserRegistry();
-		assertThrows(IOException.class, () -> made.initialize(PREFIX));
-		makeDomain();
 		try (JdbcUserRegistry users = new JdbcUserRegistry()) {
 			users.initialize(PREFIX);
-			users.apply(UserRegistry.SUPER_USER, new PrincipalChanges().createUser("bob"));
-			assertNotNull(users.findPrincipal("bob"));
+			assertTrue(users.apply(UserRegistry.SUPER_USER, new PrincipalChanges().createDomain("example.com").createUser("bob")));
 		}
 		try (JdbcUserRegistry users = new JdbcUserRegistry()) {
 			users.initialize(); // no prefix: the shared settings
@@ -115,25 +102,60 @@ class JdbcUserRegistryInitializeTest {
 	}
 
 	@Test
-	void aMissingSettingSaysWhichOne() {
+	void theDefaultDomainIsOptional() throws Exception {
+		System.setProperty(PREFIX + ".url", database.url());
+		System.setProperty(PREFIX + ".user", "SA");
+		try (JdbcUserRegistry users = new JdbcUserRegistry()) {
+			users.initialize(PREFIX);
+			assertNull(users.getDefaultDomain());
+			assertTrue(users.apply(UserRegistry.SUPER_USER, new PrincipalChanges().createDomain("example.com").createUser("bob@example.com")));
+			assertNotNull(users.findPrincipal("bob@example.com"));
+		}
+	}
+
+	@Test
+	void aNewDomainGetsTheMechanismsTheSettingNames() throws Exception {
+		settings(PREFIX);
+		System.setProperty(PREFIX + ".mechanisms", "scram-sha-256, plain");
+		try (JdbcUserRegistry users = new JdbcUserRegistry()) {
+			users.initialize(PREFIX);
+			assertEquals(Arrays.asList("scram-sha-256", "plain"), users.getMechanisms());
+			assertTrue(users.apply(UserRegistry.SUPER_USER, new PrincipalChanges().createDomain("example.com")));
+			assertEquals(2, database.count("SELECT COUNT(*) FROM iam_domain_auth_mechanism"));
+			assertTrue(users.supports(PasswordCredential.class, null));
+		}
+	}
+
+	@Test
+	void aMissingUrlSaysWhichSettingIsMissing() {
 		System.setProperty(PREFIX + ".domain", "example.com");
 		IOException e = assertThrows(IOException.class, () -> new JdbcUserRegistry().initialize(PREFIX));
 		assertTrue(e.getMessage().contains(PREFIX + ".url"), e.getMessage());
-		System.clearProperty(PREFIX + ".domain");
-		System.setProperty(PREFIX + ".url", url);
+	}
+
+	@Test
+	void tooFewIterationsAreRefused() {
+		settings(PREFIX);
+		System.setProperty(PREFIX + ".scramIterations", "10");
+		IOException e = assertThrows(IOException.class, () -> new JdbcUserRegistry().initialize(PREFIX));
+		assertTrue(e.getMessage().contains(PREFIX + ".scramIterations"), e.getMessage());
+		System.setProperty(PREFIX + ".scramIterations", "many");
 		e = assertThrows(IOException.class, () -> new JdbcUserRegistry().initialize(PREFIX));
-		assertTrue(e.getMessage().contains(PREFIX + ".domain"), e.getMessage());
+		assertTrue(e.getMessage().contains("not a number"), e.getMessage());
+	}
+
+	@Test
+	void aRegistryThatWasNotStartedSaysSo() {
+		assertThrows(IllegalStateException.class, () -> new JdbcUserRegistry().findPrincipal("alice"));
 	}
 
 	@Test
 	void theFrameworkCanMakeItByClassName() throws Exception {
 		settings(PREFIX);
-		assertThrows(IOException.class, () -> new JdbcUserRegistry().initialize(PREFIX));
-		makeDomain();
 		UserRegistry users = (UserRegistry) Class.forName(JdbcUserRegistry.class.getName()).getDeclaredConstructor().newInstance();
 		try {
 			users.initialize(PREFIX);
-			assertTrue(users.supports(us.bringardner.parley.iam.credential.ProofCredential.class, us.bringardner.parley.iam.StoredCredentialType.SCRAM_SHA_256), "started and reading its domain");
+			assertTrue(users.supports(ProofCredential.class, StoredCredentialType.SCRAM_SHA_256), "started and ready");
 		} finally {
 			users.close();
 		}
