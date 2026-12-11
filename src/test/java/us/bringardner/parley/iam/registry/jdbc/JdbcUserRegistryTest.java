@@ -54,6 +54,7 @@ import us.bringardner.parley.iam.AuthorizationResult;
 import us.bringardner.parley.iam.EntityId;
 import us.bringardner.parley.iam.ParleyPermission;
 import us.bringardner.parley.iam.ParleyPrincipal;
+import us.bringardner.parley.iam.UserRegistry;
 import us.bringardner.parley.iam.PrincipalChanges;
 import us.bringardner.parley.iam.UserRegistry.Kind;
 import us.bringardner.parley.iam.permission.BasicParleyPermission;
@@ -222,10 +223,10 @@ class JdbcUserRegistryTest {
 	void principalsAreFoundByNameAndIdWithTheirAttributes() throws Exception {
 		ParleyPrincipal alice = users.findPrincipal("ALICE");
 		assertEquals("Alice", alice.getName());
-		assertFalse(alice.isGroup());
+		assertEquals(UserRegistry.Kind.USER, alice.getKind());
 		assertEquals(alice, users.findPrincipal(alice.getId()));
 		assertEquals(alice, users.findUser("alice"));
-		assertTrue(users.findPrincipal("staff").isGroup());
+		assertEquals(UserRegistry.Kind.GROUP, users.findPrincipal("staff").getKind());
 		assertEquals(null, users.findUser("staff"));
 		assertEquals(null, users.findPrincipal("nobody"));
 		users.setAttribute(alice, "mail", "alice@example.com");

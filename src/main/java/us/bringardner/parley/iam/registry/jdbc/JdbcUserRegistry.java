@@ -278,7 +278,7 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 				}
 			}
 		}
-		return new BasicParleyPrincipal(EntityId.of(row.id), row.name, row.isGroup(), attributes);
+		return new BasicParleyPrincipal(EntityId.of(row.id), row.name, row.isGroup() ? UserRegistry.Kind.GROUP : UserRegistry.Kind.USER, attributes);
 	}
 
 	private Row activeByName(Connection con, String name) throws SQLException {
@@ -490,8 +490,8 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 
 	@Override
 	public boolean isEnabled(ParleyPrincipal user) throws UserRegistryUnavailableException {
-		if (user != null && user.isGroup()) {
-			return true;
+		if (user != null && user.getKind() != UserRegistry.Kind.USER) {
+			return true; // a group has no on and off
 		}
 		return db.read(con -> {
 			Row row = managed(con, user);
