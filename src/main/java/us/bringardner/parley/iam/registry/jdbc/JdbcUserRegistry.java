@@ -25,15 +25,18 @@
 package us.bringardner.parley.iam.registry.jdbc;
 
 import java.io.IOException;
+import java.security.cert.CertificateEncodingException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -51,44 +54,50 @@ import us.bringardner.parley.iam.ParleyPrincipal;
 import us.bringardner.parley.iam.PrincipalChanges;
 import us.bringardner.parley.iam.ProtectedResource;
 import us.bringardner.parley.iam.Requester;
+import us.bringardner.parley.iam.ScramCredentials;
 import us.bringardner.parley.iam.StoredCredential;
 import us.bringardner.parley.iam.StoredCredentialType;
 import us.bringardner.parley.iam.UserRegistry;
 import us.bringardner.parley.iam.UserRegistryUnavailableException;
+import us.bringardner.parley.iam.credential.CertificateCredential;
 import us.bringardner.parley.iam.credential.PasswordCredential;
 import us.bringardner.parley.iam.credential.ProofCredential;
-import us.bringardner.parley.iam.domain.Domain;
-import us.bringardner.parley.iam.domain.DomainChanges;
-import us.bringardner.parley.iam.domain.LoginResult;
+import us.bringardner.parley.iam.credential.TokenCredential;
 import us.bringardner.parley.iam.permission.BasicParleyPermission;
 import us.bringardner.parley.iam.permission.StandardPermissions;
 import us.bringardner.parley.iam.principal.BasicParleyPrincipal;
+import us.bringardner.parley.jdbc.schema.InstallReport;
 
 /**
- * Today's {@link UserRegistry} over one domain of the database
- * registry, so a server that asks for a user registry can be given the database without change
- * (decision 55: the old and the new interfaces live side by side).
+ * A {@link UserRegistry} that keeps its users, groups and domains in a relational database (decisions 116 to 125).
+ * It is the module's one public class; the database tables are its own business, and what it offers is
+ * {@link UserRegistry} and {@link ParleyPrincipal}.
  * <p>
- * It behaves as {@code FileUserRegistry} does, except where the new model is wider: a user also
- * holds what its groups are granted, a permission is a name for the whole server (no resource
- * ids), and a user's password is one SCRAM value (decision 63). User and group names are the
- * domain's own names, with no {@code @domain} part. What is read for logins and for asking who
- * may do what sees active users and groups only; what is read to manage them also sees users
- * that are switched off (inactive, locked, pending), never deleted ones.
+ * <b>Names.</b> One registry serves every active domain. A user or group is named {@code name@domain}, in any case;
+ * the principal carries the name as it was created. A domain is named by its domain name, which has no {@code @}. A bare
+ * name (no {@code @}) is a user or group of the {@value #PROPERTY_DOMAIN} setting's domain when there is one and it has
+ * such a member, and otherwise a domain of that name. {@link #findUser} and {@link #findDomain} never take one for the other.
  * <p>
- * Who may change the domain: an active user of it who holds {@code admin}, directly or through a
- * group ({@link #canModify}); {@link #apply(ParleyPrincipal, PrincipalChanges)} makes the whole
- * change set or, for anyone else, none of it. The grants table keeps plain permission names, so
- * there is no authority over one group alone. The application changes the domain as
- * {@link UserRegistry#SUPER_USER}; {@code apply} is the only way to change it. The single-step
- * methods are protected and don't check who is asking; they are what {@code apply} is made of.
+ * <b>Reading.</b> Logins and permission checks see what is switched on: an active user or group of an active domain.
+ * The reads for a management page ({@link #findDirectGroups}, {@link #isEnabled}, {@link #findPrincipals},
+ * {@link #findGrants}) also see what is switched off, never what is deleted. Groups nest: a group can be a member of
+ * another group of the same domain, and {@link #findGroups} follows them.
  * <p>
- * Passwords that come in are copied by the change set and wiped by it; the callers' arrays are
- * wiped here too.
+ * <b>Changing.</b> {@link #apply} makes a whole change set in one transaction or none of it. Who may: the application
+ * ({@link UserRegistry#SUPER_USER}); an active user who holds the permission {@code admin}, directly or through a
+ * group; and, for their own attributes and password only, any active user (decisions 109 and 114). Grants are for the
+ * whole server, never for one resource.
+ * <p>
+ * <b>Settings</b>, each read as {@code <prefix>.<name>} and then as {@code parley.iam.registry.<name>}:
+ * {@value #PROPERTY_URL} (required), {@value #PROPERTY_USER}, {@value #PROPERTY_PASSWORD} (a reference such as
+ * {@code @keychain:...} is resolved), {@value #PROPERTY_POOL} (parley, hikari or dbcp2),
+ * {@value #PROPERTY_UPGRADE_SCHEMA} ({@code false} to only check the tables), {@value #PROPERTY_DOMAIN} (the default
+ * domain for bare names; optional), {@value #PROPERTY_MECHANISMS} (what a new domain allows, default
+ * {@value #DEFAULT_MECHANISMS}) and {@value #PROPERTY_SCRAM_ITERATIONS}.
  */
-public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
+public class JdbcUserRegistry extends BaseObject implements UserRegistry {
 
-	private static final String ACTIVE = "active";
+	private static final System.Logger LOG = System.getLogger(JdbcUserRegistry.class.getName());
 
 	/** The setting that names the database (a JDBC URL), as the JDBC file system's {@code url} */
 	public static final String PROPERTY_URL = "url";
@@ -100,13 +109,29 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 	public static final String PROPERTY_POOL = "pool";
 	/** The setting that says "false" to leave an older schema as it is (the default makes or upgrades the tables) */
 	public static final String PROPERTY_UPGRADE_SCHEMA = "upgradeSchema";
-	/** The setting that names the domain whose users this registry serves */
+	/** The setting that names the default domain, the one a name with no {@code @domain} part belongs to */
 	public static final String PROPERTY_DOMAIN = "domain";
+	/** The setting that lists the authentication mechanisms a new domain allows, separated by commas (decision 118) */
+	public static final String PROPERTY_MECHANISMS = "mechanisms";
+	/** The setting that says how many iterations each new password value has */
+	public static final String PROPERTY_SCRAM_ITERATIONS = "scramIterations";
+
+	/** What {@value #PROPERTY_MECHANISMS} is when it is not set */
+	public static final String DEFAULT_MECHANISMS = "scram-sha-256";
+	public static final int DEFAULT_SCRAM_ITERATIONS = ScramPassword.DEFAULT_ITERATIONS;
+	public static final int MIN_SCRAM_ITERATIONS = ScramPassword.DEFAULT_ITERATIONS;
 	/** How long {@link #initialize(String)} waits for the pool to start */
 	public static final long DEFAULT_POOL_START_MS = 10_000L;
 
+	private static final String TOKEN = "token";
+	private static final String CERTIFICATE = "certificate";
+	private static final String NOT_EXPIRED = "(c.expires IS NULL OR c.expires > CURRENT_TIMESTAMP)";
+	private static final ScramCredentials NOTHING_TO_CHECK = ScramPassword.create("not a real password".toCharArray());
+
 	private Db db;
-	private JdbcDomain domain;
+	private String defaultDomain;
+	private List<String> mechanisms = Collections.singletonList(DEFAULT_MECHANISMS);
+	private RegistryWriter writer;
 	/** What {@link #initialize(String)} opened, for {@link #close()}; null when the registry was given its database */
 	private String[] ownedPool;
 
@@ -118,16 +143,55 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 	}
 
 	/**
-	 * @param registry the database registry
-	 * @param domainName the domain whose users this registry serves
-	 * @throws IllegalArgumentException when there is no such domain
-	 * @throws UserRegistryUnavailableException when the database can't be read
+	 * A registry over a database that someone else opened and closes.
+	 *
+	 * @param pool the database; whoever opened it closes it
+	 * @param defaultDomain the domain a name with no {@code @domain} part belongs to, or null for none
+	 * @param mechanisms what a domain made by this registry allows; null or empty for {@value #DEFAULT_MECHANISMS}
+	 * @param upgradeSchema true to make or upgrade the tables, false to only check them
+	 * @throws UserRegistryUnavailableException when the database can't be used
 	 */
-	public JdbcUserRegistry(JdbcDomainRegistry registry, String domainName) throws UserRegistryUnavailableException {
-		Domain found = registry.findDomain(domainName)
-				.orElseThrow(() -> new IllegalArgumentException("There is no domain named " + domainName));
-		this.db = registry.db();
-		this.domain = (JdbcDomain) found;
+	public JdbcUserRegistry(ConnectionPool pool, String defaultDomain, List<String> mechanisms, boolean upgradeSchema)
+			throws UserRegistryUnavailableException {
+		start(pool, defaultDomain, mechanisms, DEFAULT_SCRAM_ITERATIONS, upgradeSchema);
+	}
+
+	private void start(ConnectionPool pool, String domain, List<String> allowed, int iterations, boolean upgrade)
+			throws UserRegistryUnavailableException {
+		if (iterations < MIN_SCRAM_ITERATIONS) {
+			throw new IllegalArgumentException("A password value needs at least " + MIN_SCRAM_ITERATIONS + " iterations");
+		}
+		List<String> list = new ArrayList<>();
+		if (allowed != null) {
+			for (String m : allowed) {
+				String mechanism = m == null ? "" : m.trim().toLowerCase(Locale.ROOT);
+				if (mechanism.isEmpty() || mechanism.length() > 64) {
+					throw new IllegalArgumentException("Not an authentication mechanism: " + m);
+				}
+				if (!list.contains(mechanism)) {
+					list.add(mechanism);
+				}
+			}
+		}
+		if (list.isEmpty()) {
+			list.add(DEFAULT_MECHANISMS);
+		}
+		Db made = new Db(pool, iterations);
+		made.read(con -> {
+			try {
+				InstallReport report = IamSchema.install(con, upgrade);
+				if (report.isChanged()) {
+					LOG.log(System.Logger.Level.INFO, "The user registry schema was changed: {0}", report.getRan());
+				}
+				return report;
+			} catch (IOException e) {
+				throw new SQLException("The registry's DDL can't be read: " + e.getMessage(), e);
+			}
+		});
+		this.db = made;
+		this.defaultDomain = domain == null || domain.trim().isEmpty() ? null : domain.trim();
+		this.mechanisms = Collections.unmodifiableList(list);
+		this.writer = new RegistryWriter(made, this.defaultDomain, this.mechanisms);
 	}
 
 	private String setting(String name) {
@@ -139,14 +203,10 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 	}
 
 	/**
-	 * Open the database the settings name, through a pool of parley-files-jdbc, and serve the domain they name. Each
-	 * setting is looked up as {@code <propertyPrefix>.<name>}, then as {@code parley.iam.registry.<name>}. They are
-	 * the JDBC file system's own: {@value #PROPERTY_URL} (required), {@value #PROPERTY_USER}, {@value #PROPERTY_PASSWORD}
-	 * (a reference such as {@code @keychain:...} is resolved), {@value #PROPERTY_POOL}, {@value #PROPERTY_UPGRADE_SCHEMA},
-	 * and {@value #PROPERTY_DOMAIN} (required).
+	 * Open the database the settings name, through a pool of parley-files-jdbc, and make or check the tables.
 	 *
-	 * @throws IOException if a required setting is missing, the password can't be resolved, the pool or the database
-	 *         can't be opened (a {@link UserRegistryUnavailableException}), or there is no such domain
+	 * @throws IOException if {@value #PROPERTY_URL} is missing, the password can't be resolved, a setting is wrong, or the
+	 *         pool or the database can't be opened (a {@link UserRegistryUnavailableException})
 	 */
 	@Override
 	public synchronized void initialize(String propertyPrefix) throws IOException {
@@ -158,19 +218,29 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 		if (url == null) {
 			throw new IOException("Can't find the database: set " + propertyName(PROPERTY_URL) + " or " + DEFAULT_PROPERTY_PREFIX + "." + PROPERTY_URL);
 		}
-		String domainName = setting(PROPERTY_DOMAIN);
-		if (domainName == null) {
-			throw new IOException("Can't find the domain: set " + propertyName(PROPERTY_DOMAIN) + " or " + DEFAULT_PROPERTY_PREFIX + "." + PROPERTY_DOMAIN);
-		}
 		String user = setting(PROPERTY_USER);
 		String poolType = setting(PROPERTY_POOL);
 		boolean upgrade = !"false".equalsIgnoreCase(setting(PROPERTY_UPGRADE_SCHEMA));
+		int iterations = DEFAULT_SCRAM_ITERATIONS;
+		String configuredIterations = setting(PROPERTY_SCRAM_ITERATIONS);
+		if (configuredIterations != null) {
+			try {
+				iterations = Integer.parseInt(configuredIterations);
+			} catch (NumberFormatException e) {
+				throw new IOException(propertyName(PROPERTY_SCRAM_ITERATIONS) + " is not a number: " + configuredIterations);
+			}
+			if (iterations < MIN_SCRAM_ITERATIONS) {
+				throw new IOException(propertyName(PROPERTY_SCRAM_ITERATIONS) + " must be at least " + MIN_SCRAM_ITERATIONS);
+			}
+		}
+		List<String> allowed = Arrays.asList(
+				(setting(PROPERTY_MECHANISMS) == null ? DEFAULT_MECHANISMS : setting(PROPERTY_MECHANISMS)).split("[,;\\s]+"));
 		String password = null;
 		String configured = setting(PROPERTY_PASSWORD);
 		if (configured != null) {
 			char[] pw = Credentials.secret(configured, new CredentialRequest("jdbc", PROPERTY_PASSWORD, null, user));
 			password = new String(pw);
-			java.util.Arrays.fill(pw, '\0');
+			Arrays.fill(pw, '\0');
 		}
 		ConnectionPool pool;
 		try {
@@ -186,91 +256,100 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 			throw new UserRegistryUnavailableException("Interrupted while the connection pool was starting", e);
 		}
 		try {
-			JdbcDomainRegistry registry = JdbcDomainRegistry.open(new PoolDataSource(pool), upgrade);
-			Domain found = registry.findDomain(domainName)
-					.orElseThrow(() -> new IOException("There is no domain named " + domainName + " in " + url));
-			this.db = registry.db();
-			this.domain = (JdbcDomain) found;
+			start(pool, setting(PROPERTY_DOMAIN), allowed, iterations, upgrade);
 			this.ownedPool = new String[] { poolType, url, user, password };
 		} catch (IOException | RuntimeException e) {
 			ConnectionPools.removeConnectionPool(poolType, url, user, password);
+			db = null;
+			writer = null;
 			throw e;
 		}
 	}
 
-	/** A row of iam_entity, before it is made into a principal */
-	private static final class Row {
-		final String id;
-		final String kind;
-		final String name;
-		final boolean active;
-
-		Row(String id, String kind, String name, boolean active) {
-			this.id = id;
-			this.kind = kind;
-			this.name = name;
-			this.active = active;
-		}
-
-		boolean isGroup() {
-			return "group".equals(kind);
-		}
+	/** @return the domain a name with no {@code @domain} part belongs to, or null when there is none */
+	public String getDefaultDomain() {
+		return defaultDomain;
 	}
 
-	// ---------- logging in ----------
-
-	@Override
-	public boolean supports(Class<? extends Credential> kind, StoredCredentialType stored) {
-		return domain.supports(kind, stored);
+	/** @return the mechanisms a domain made by this registry allows */
+	public List<String> getMechanisms() {
+		return mechanisms;
 	}
 
-	@Override
-	public AuthenticationResult authenticate(Credential credential) {
-		if (credential == null) {
-			return AuthenticationResult.refused("no credential");
+	private Db db() {
+		Db d = db;
+		if (d == null) {
+			throw new IllegalStateException("The registry has not been initialized");
 		}
-		if (credential instanceof ProofCredential) {
-			// the framework runs the proof against findStoredCredential
-			return AuthenticationResult.unsupported("a proof is checked by the framework from the stored value");
-		}
-		if (credential instanceof PasswordCredential || domain.supports(credential.getClass(), null)) {
-			LoginResult result = domain.authenticate(credential);
-			switch (result.getOutcome()) {
-			case AUTHENTICATED:
-				try {
-					ParleyPrincipal principal = findPrincipal(EntityId.of(result.getUser().getId()));
-					if (principal == null) {
-						return AuthenticationResult.refused("no longer active");
-					}
-					return AuthenticationResult.authenticated(principal, result.getMethod());
-				} catch (UserRegistryUnavailableException e) {
-					return AuthenticationResult.unavailable(e.getMessage());
-				}
-			case UNAVAILABLE:
-				return AuthenticationResult.unavailable(result.getReason());
-			case UNSUPPORTED:
-				return AuthenticationResult.unsupported(result.getReason());
-			default:
-				return AuthenticationResult.refused(result.getReason());
+		return d;
+	}
+
+	// ---------- finding what is switched on ----------
+
+	private Row activeDomain(Connection con, String name) throws SQLException {
+		try (PreparedStatement ps = con.prepareStatement(Row.ACTIVE + "WHERE e.kind = 'domain' AND e.name_key = ?")) {
+			ps.setString(1, Db.key(name));
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next() ? Row.of(rs) : null;
 			}
 		}
-		return AuthenticationResult.unsupported("not a kind of credential this registry checks");
 	}
 
-	@Override
-	public StoredCredential findStoredCredential(String user, StoredCredentialType type)
-			throws UserRegistryUnavailableException {
-		return domain.findStored(user, type);
+	private Row activeMember(Connection con, String local, String domain, boolean onlyUsers) throws SQLException {
+		try (PreparedStatement ps = con.prepareStatement(Row.ACTIVE + "WHERE e.kind <> 'domain' AND e.name_key = ? AND d.name_key = ?"
+				+ (onlyUsers ? " AND e.kind = 'user'" : ""))) {
+			ps.setString(1, Db.key(local));
+			ps.setString(2, Db.key(domain));
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next() ? Row.of(rs) : null;
+			}
+		}
 	}
 
-	// ---------- reading, for logins and permission checks (active only) ----------
+	private Row activePrincipal(Connection con, String name, boolean onlyUsers) throws SQLException {
+		Names n = Names.parse(name);
+		if (n == null) {
+			return null;
+		}
+		if (n.domain != null) {
+			return activeMember(con, n.local, n.domain, onlyUsers);
+		}
+		if (defaultDomain != null) {
+			Row member = activeMember(con, n.local, defaultDomain, onlyUsers);
+			if (member != null) {
+				return member;
+			}
+		}
+		return onlyUsers ? null : activeDomain(con, n.local);
+	}
 
-	private static final String ENTITY = "SELECT e.id, e.kind, e.name FROM iam_active_entity e WHERE e.domain_id = ? ";
+	private Row activeById(Connection con, String id) throws SQLException {
+		try (PreparedStatement ps = con.prepareStatement(Row.ACTIVE + "WHERE e.id = ?")) {
+			ps.setString(1, id);
+			try (ResultSet rs = ps.executeQuery()) {
+				return rs.next() ? Row.of(rs) : null;
+			}
+		}
+	}
+
+	private List<Row> rows(Connection con, String sql, String... values) throws SQLException {
+		List<Row> ret = new ArrayList<>();
+		try (PreparedStatement ps = con.prepareStatement(sql)) {
+			for (int i = 0; i < values.length; i++) {
+				ps.setString(i + 1, values[i]);
+			}
+			try (ResultSet rs = ps.executeQuery()) {
+				while (rs.next()) {
+					ret.add(Row.of(rs));
+				}
+			}
+		}
+		return ret;
+	}
 
 	private ParleyPrincipal principalOf(Connection con, Row row) throws SQLException {
 		Map<String, Object> attributes = new LinkedHashMap<>();
-		try (PreparedStatement ps = con
-				.prepareStatement("SELECT name, attribute_value FROM iam_attribute WHERE entity_id = ? ORDER BY name")) {
+		try (PreparedStatement ps = con.prepareStatement("SELECT name, attribute_value FROM iam_attribute WHERE entity_id = ? ORDER BY name")) {
 			ps.setString(1, row.id);
 			try (ResultSet rs = ps.executeQuery()) {
 				while (rs.next()) {
@@ -278,36 +357,258 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 				}
 			}
 		}
-		return new BasicParleyPrincipal(EntityId.of(row.id), row.name, row.isGroup() ? UserRegistry.Kind.GROUP : UserRegistry.Kind.USER, attributes);
+		return new BasicParleyPrincipal(EntityId.of(row.id), row.fullName(), row.principalKind(), attributes);
 	}
 
-	private Row activeByName(Connection con, String name) throws SQLException {
-		try (PreparedStatement ps = con.prepareStatement(ENTITY + "AND e.name_key = ?")) {
-			ps.setString(1, domain.getId());
-			ps.setString(2, Db.key(name));
-			try (ResultSet rs = ps.executeQuery()) {
-				return rs.next() ? new Row(rs.getString(1), rs.getString(2), rs.getString(3), true) : null;
+	private Set<ParleyPrincipal> principalsOf(Connection con, List<Row> rows) throws SQLException {
+		Set<ParleyPrincipal> ret = new LinkedHashSet<>();
+		for (Row row : rows) {
+			ret.add(principalOf(con, row));
+		}
+		return ret;
+	}
+
+	/**
+	 * The groups a user or group is in, directly or through other groups, not including itself.
+	 *
+	 * @param activeOnly true for the groups that are switched on (what holds permissions), false for every group that is
+	 *        not deleted
+	 */
+	private List<Row> groupsOf(Connection con, String start, boolean activeOnly) throws SQLException {
+		List<Row> found = new ArrayList<>();
+		Set<String> seen = new LinkedHashSet<>();
+		seen.add(start);
+		List<String> todo = new ArrayList<>();
+		todo.add(start);
+		while (!todo.isEmpty()) {
+			String next = todo.remove(todo.size() - 1);
+			List<Row> direct = activeOnly
+					? rows(con, Row.ACTIVE + "WHERE e.id IN (SELECT group_id FROM iam_membership WHERE user_id = ?) ORDER BY e.name_key", next)
+					: rows(con, Row.MANAGED + "AND e.id IN (SELECT group_id FROM iam_membership WHERE user_id = ?) ORDER BY e.name_key", next);
+			for (Row group : direct) {
+				if (seen.add(group.id)) {
+					found.add(group);
+					todo.add(group.id);
+				}
+			}
+		}
+		return found;
+	}
+
+	// ---------- logging in ----------
+
+	@Override
+	public boolean supports(Class<? extends Credential> kind, StoredCredentialType stored) {
+		String mechanism;
+		if (kind == PasswordCredential.class) {
+			mechanism = "plain";
+		} else if (kind == TokenCredential.class) {
+			mechanism = TOKEN;
+		} else if (kind == CertificateCredential.class) {
+			mechanism = CERTIFICATE;
+		} else if (kind == ProofCredential.class && stored != null) {
+			mechanism = mechanismFor(stored);
+		} else {
+			return false;
+		}
+		if (mechanism == null || db == null) {
+			return false;
+		}
+		try {
+			return db.read(con -> {
+				// every active domain must allow it, since a server offers a method only when every user can use it
+				int domains = count(con, "SELECT COUNT(*) FROM iam_active_entity e WHERE e.kind = 'domain'");
+				if (domains == 0) {
+					return mechanisms.contains(mechanism);
+				}
+				try (PreparedStatement ps = con.prepareStatement("SELECT COUNT(*) FROM iam_active_entity e WHERE e.kind = 'domain' AND NOT EXISTS "
+						+ "(SELECT 1 FROM iam_domain_auth_mechanism m WHERE m.domain_id = e.id AND m.mechanism = ?)")) {
+					ps.setString(1, mechanism);
+					try (ResultSet rs = ps.executeQuery()) {
+						rs.next();
+						return rs.getInt(1) == 0;
+					}
+				}
+			});
+		} catch (UserRegistryUnavailableException e) {
+			return false;
+		}
+	}
+
+	private static int count(Connection con, String sql) throws SQLException {
+		try (PreparedStatement ps = con.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+			rs.next();
+			return rs.getInt(1);
+		}
+	}
+
+	private static String mechanismFor(StoredCredentialType stored) {
+		if (StoredCredentialType.SCRAM_SHA_256.equals(stored)) {
+			return RegistryWriter.SCRAM;
+		}
+		if (StoredCredentialType.SSH_PUBLIC_KEYS.equals(stored)) {
+			return "publickey";
+		}
+		return null;
+	}
+
+	@Override
+	public AuthenticationResult authenticate(Credential credential) {
+		if (credential == null) {
+			return AuthenticationResult.refused("no credential");
+		}
+		try {
+			if (credential instanceof ProofCredential) {
+				// the framework runs the proof against findStoredCredential
+				return AuthenticationResult.unsupported("a proof is checked by the framework from the stored value");
+			}
+			if (credential instanceof PasswordCredential) {
+				return password((PasswordCredential) credential);
+			}
+			if (credential instanceof TokenCredential && supports(TokenCredential.class, null)) {
+				return byKey(TOKEN, LookupKeys.token(((TokenCredential) credential).getToken()), TOKEN);
+			}
+			if (credential instanceof CertificateCredential && supports(CertificateCredential.class, null)) {
+				List<java.security.cert.Certificate> chain = ((CertificateCredential) credential).getChain();
+				if (chain.isEmpty()) {
+					return AuthenticationResult.refused("no certificate");
+				}
+				try {
+					return byKey(CERTIFICATE, LookupKeys.certificate(chain.get(0)), CERTIFICATE);
+				} catch (CertificateEncodingException e) {
+					return AuthenticationResult.refused("the certificate can't be read");
+				}
+			}
+			return AuthenticationResult.unsupported("not a kind of credential this registry checks");
+		} catch (UserRegistryUnavailableException e) {
+			return AuthenticationResult.unavailable(e.getMessage());
+		}
+	}
+
+	/** A user and the values of one kind of credential it holds */
+	private static final class Found {
+		final Row user;
+		final List<String> values;
+
+		Found(Row user, List<String> values) {
+			this.user = user;
+			this.values = values;
+		}
+	}
+
+	private Found findWithCredentials(String userName, String type) throws UserRegistryUnavailableException {
+		return db().read(con -> {
+			Row user = activePrincipal(con, userName, true);
+			if (user == null) {
+				return null;
+			}
+			List<String> values = new ArrayList<>();
+			try (PreparedStatement ps = con.prepareStatement("SELECT c.credential_value FROM iam_credential c"
+					+ " WHERE c.user_id = ? AND c.credential_type = ? AND " + NOT_EXPIRED + " ORDER BY c.created, c.id")) {
+				ps.setString(1, user.id);
+				ps.setString(2, type);
+				try (ResultSet rs = ps.executeQuery()) {
+					while (rs.next()) {
+						values.add(rs.getString(1));
+					}
+				}
+			}
+			return new Found(user, values);
+		});
+	}
+
+	private AuthenticationResult password(PasswordCredential credential) throws UserRegistryUnavailableException {
+		char[] password = credential.getPassword();
+		try {
+			if (credential.getUser() == null) {
+				return AuthenticationResult.refused("no user name");
+			}
+			Found found = findWithCredentials(credential.getUser(), RegistryWriter.SCRAM);
+			if (found == null || found.values.isEmpty()) {
+				ScramPassword.verify(password, NOTHING_TO_CHECK); // take as long as for a user who has one
+				return AuthenticationResult.refused(found == null ? "unknown user" : "no password");
+			}
+			for (String stored : found.values) {
+				if (ScramPassword.verify(password, ScramCredentials.parse(stored))) {
+					ParleyPrincipal principal = findPrincipal(EntityId.of(found.user.id));
+					return principal == null ? AuthenticationResult.refused("no longer active")
+							: AuthenticationResult.authenticated(principal, "password");
+				}
+			}
+			return AuthenticationResult.refused("wrong password");
+		} finally {
+			if (password != null) {
+				Arrays.fill(password, '\0');
 			}
 		}
 	}
 
-	private Row activeById(Connection con, String id) throws SQLException {
-		try (PreparedStatement ps = con.prepareStatement(ENTITY + "AND e.id = ?")) {
-			ps.setString(1, domain.getId());
-			ps.setString(2, id);
-			try (ResultSet rs = ps.executeQuery()) {
-				return rs.next() ? new Row(rs.getString(1), rs.getString(2), rs.getString(3), true) : null;
+	private AuthenticationResult byKey(String type, String lookupKey, String method) throws UserRegistryUnavailableException {
+		ParleyPrincipal principal = db().read(con -> {
+			List<Row> rows = rows(con, "SELECT e.id, e.kind, e.name, e.domain_id, d.name, 'active' FROM iam_credential c "
+					+ "JOIN iam_active_entity e ON e.id = c.user_id LEFT JOIN iam_entity d ON d.id = e.domain_id "
+					+ "WHERE c.credential_type = ? AND c.lookup_key = ? AND " + NOT_EXPIRED, type, lookupKey);
+			return rows.size() == 1 ? principalOf(con, rows.get(0)) : null;
+		});
+		return principal == null ? AuthenticationResult.refused("no active user holds it")
+				: AuthenticationResult.authenticated(principal, method);
+	}
+
+	@Override
+	public StoredCredential findStoredCredential(String user, StoredCredentialType type) throws UserRegistryUnavailableException {
+		if (user == null || type == null
+				|| (!StoredCredentialType.SCRAM_SHA_256.equals(type) && !StoredCredentialType.SSH_PUBLIC_KEYS.equals(type))) {
+			return null;
+		}
+		Found found = findWithCredentials(user, type.getName());
+		if (found == null) {
+			return null;
+		}
+		for (String stored : found.values) {
+			if (StoredCredentialType.SCRAM_SHA_256.equals(type)) {
+				ScramCredentials credentials = ScramCredentials.parse(stored);
+				if (credentials != null) {
+					return new StoredCredential(type, credentials);
+				}
+			} else {
+				return new StoredCredential(type, stored);
 			}
 		}
+		return null;
 	}
+
+	// ---------- reading, for logins and permission checks (what is switched on) ----------
 
 	@Override
 	public ParleyPrincipal findPrincipal(String name) throws UserRegistryUnavailableException {
 		if (name == null || name.isEmpty()) {
 			return null;
 		}
-		return db.read(con -> {
-			Row row = activeByName(con, name);
+		return db().read(con -> {
+			Row row = activePrincipal(con, name, false);
+			return row == null ? null : principalOf(con, row);
+		});
+	}
+
+	@Override
+	public ParleyPrincipal findUser(String name) throws UserRegistryUnavailableException {
+		if (name == null || name.isEmpty()) {
+			return null;
+		}
+		return db().read(con -> {
+			Row row = activePrincipal(con, name, true);
+			return row == null ? null : principalOf(con, row);
+		});
+	}
+
+	@Override
+	public ParleyPrincipal findDomain(String name) throws UserRegistryUnavailableException {
+		Names n = Names.parse(name);
+		if (n == null || n.domain != null) {
+			return null;
+		}
+		return db().read(con -> {
+			Row row = activeDomain(con, n.local);
 			return row == null ? null : principalOf(con, row);
 		});
 	}
@@ -317,7 +618,7 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 		if (id == null) {
 			return null;
 		}
-		return db.read(con -> {
+		return db().read(con -> {
 			Row row = activeById(con, id.getValue());
 			return row == null ? null : principalOf(con, row);
 		});
@@ -328,35 +629,18 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 		if (principal == null) {
 			return Collections.emptySet();
 		}
-		return db.read(con -> {
-			Row user = activeById(con, principal.getId().getValue());
-			if (user == null || user.isGroup()) {
+		return db().read(con -> {
+			Row row = activeById(con, principal.getId().getValue());
+			if (row == null || row.isDomain()) {
 				return new LinkedHashSet<ParleyPrincipal>();
 			}
-			return groupsOf(con, user.id, true);
+			return principalsOf(con, groupsOf(con, row.id, true));
 		});
 	}
 
-	private Set<ParleyPrincipal> groupsOf(Connection con, String userId, boolean activeOnly) throws SQLException {
-		String sql = activeOnly
-				? "SELECT g.id, g.kind, g.name FROM iam_membership m JOIN iam_active_entity g ON g.id = m.group_id "
-						+ "WHERE m.user_id = ? ORDER BY g.name_key"
-				: "SELECT g.id, g.kind, g.name FROM iam_membership m JOIN iam_entity g ON g.id = m.group_id "
-						+ "WHERE m.user_id = ? AND g.active_key IS NOT NULL ORDER BY g.name_key";
-		List<Row> rows = new ArrayList<>();
-		try (PreparedStatement ps = con.prepareStatement(sql)) {
-			ps.setString(1, userId);
-			try (ResultSet rs = ps.executeQuery()) {
-				while (rs.next()) {
-					rows.add(new Row(rs.getString(1), rs.getString(2), rs.getString(3), true));
-				}
-			}
-		}
-		Set<ParleyPrincipal> ret = new LinkedHashSet<>();
-		for (Row row : rows) {
-			ret.add(principalOf(con, row));
-		}
-		return ret;
+	@Override
+	public Set<ParleyPrincipal> findDomains() throws UserRegistryUnavailableException {
+		return db().read(con -> principalsOf(con, rows(con, Row.ACTIVE + "WHERE e.kind = 'domain' ORDER BY e.name_key")));
 	}
 
 	@Override
@@ -364,27 +648,13 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 		if (group == null) {
 			return Collections.emptySet();
 		}
-		return db.read(con -> {
+		return db().read(con -> {
 			Row g = activeById(con, group.getId().getValue());
-			Set<ParleyPrincipal> ret = new LinkedHashSet<>();
 			if (g == null || !g.isGroup()) {
-				return ret;
+				return new LinkedHashSet<ParleyPrincipal>();
 			}
-			List<Row> rows = new ArrayList<>();
-			try (PreparedStatement ps = con
-					.prepareStatement("SELECT u.id, u.kind, u.name FROM iam_membership m JOIN iam_active_entity u "
-							+ "ON u.id = m.user_id WHERE m.group_id = ? ORDER BY u.name_key")) {
-				ps.setString(1, g.id);
-				try (ResultSet rs = ps.executeQuery()) {
-					while (rs.next()) {
-						rows.add(new Row(rs.getString(1), rs.getString(2), rs.getString(3), true));
-					}
-				}
-			}
-			for (Row row : rows) {
-				ret.add(principalOf(con, row));
-			}
-			return ret;
+			return principalsOf(con,
+					rows(con, Row.ACTIVE + "WHERE e.id IN (SELECT user_id FROM iam_membership WHERE group_id = ?) ORDER BY e.name_key", g.id));
 		});
 	}
 
@@ -394,64 +664,26 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 			return Collections.emptySet();
 		}
 		String text = String.valueOf(value);
-		return db.read(con -> {
-			List<Row> rows = new ArrayList<>();
-			try (PreparedStatement ps = con
-					.prepareStatement("SELECT e.id, e.kind, e.name FROM iam_active_entity e JOIN iam_attribute a "
-							+ "ON a.entity_id = e.id WHERE e.domain_id = ? AND a.name = ? AND a.attribute_value = ? "
-							+ "ORDER BY e.name_key")) {
-				ps.setString(1, domain.getId());
-				ps.setString(2, name);
-				ps.setString(3, text);
-				try (ResultSet rs = ps.executeQuery()) {
-					while (rs.next()) {
-						rows.add(new Row(rs.getString(1), rs.getString(2), rs.getString(3), true));
-					}
-				}
-			}
-			Set<ParleyPrincipal> ret = new LinkedHashSet<>();
-			for (Row row : rows) {
-				ret.add(principalOf(con, row));
-			}
-			return ret;
-		});
+		return db().read(con -> principalsOf(con, rows(con, Row.ACTIVE + "WHERE e.id IN (SELECT entity_id FROM iam_attribute "
+				+ "WHERE name = ? AND attribute_value = ?) ORDER BY e.name_key", name, text)));
 	}
 
 	@Override
 	public AuthorizationResult checkPermission(Requester requester, ParleyPermission needed, ProtectedResource resource) {
-		ParleyPrincipal principal = requester.getPrincipal();
+		ParleyPrincipal principal = requester == null ? null : requester.getPrincipal();
 		if (principal == null) {
 			return AuthorizationResult.denied("nobody logged in");
 		}
-		// What is granted here is about the whole server, so compare it with the server-wide form of what is needed
-		ParleyPermission serverWide = needed.getResourceId() == null ? needed
-				: new BasicParleyPermission(needed.getName(), null);
+		if (needed == null) {
+			return AuthorizationResult.denied("no permission asked for");
+		}
 		try {
-			List<String> held = db.read(con -> {
+			String holds = db().read(con -> {
 				Row user = activeById(con, principal.getId().getValue());
-				List<String> ret = new ArrayList<>();
-				if (user == null || user.isGroup()) {
-					return ret;
-				}
-				try (PreparedStatement ps = con
-						.prepareStatement("SELECT permission FROM iam_grant WHERE entity_id = ? OR entity_id IN "
-								+ "(SELECT m.group_id FROM iam_membership m JOIN iam_active_entity g ON g.id = m.group_id "
-								+ "WHERE m.user_id = ?)")) {
-					ps.setString(1, user.id);
-					ps.setString(2, user.id);
-					try (ResultSet rs = ps.executeQuery()) {
-						while (rs.next()) {
-							ret.add(rs.getString(1));
-						}
-					}
-				}
-				return ret;
+				return user == null || !user.isUser() ? null : heldPermissionThatCovers(con, user, needed);
 			});
-			for (String name : held) {
-				ParleyPermission permission = new BasicParleyPermission(name, null);
-				if (permission.implies(serverWide)) {
-					return AuthorizationResult.allowed(principal.getName() + " holds " + permission);
-				}
+			if (holds != null) {
+				return AuthorizationResult.allowed(principal.getName() + " holds " + holds);
 			}
 			return AuthorizationResult.denied(principal.getName() + " holds nothing that covers " + needed);
 		} catch (UserRegistryUnavailableException e) {
@@ -459,68 +691,107 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 		}
 	}
 
-	// ---------- reading, for managing (also users that are switched off) ----------
+	/**
+	 * What is granted here is about the whole server, so what is needed is compared in its server-wide form.
+	 *
+	 * @return the name of a permission the user holds, directly or through its groups, that covers what is needed; null for none
+	 */
+	private String heldPermissionThatCovers(Connection con, Row user, ParleyPermission needed) throws SQLException {
+		ParleyPermission serverWide = needed.getResourceId() == null ? needed : new BasicParleyPermission(needed.getName(), null);
+		List<String> holders = new ArrayList<>();
+		holders.add(user.id);
+		for (Row group : groupsOf(con, user.id, true)) {
+			holders.add(group.id);
+		}
+		for (String holder : holders) {
+			try (PreparedStatement ps = con.prepareStatement("SELECT permission FROM iam_grant WHERE entity_id = ?")) {
+				ps.setString(1, holder);
+				try (ResultSet rs = ps.executeQuery()) {
+					while (rs.next()) {
+						if (new BasicParleyPermission(rs.getString(1), null).implies(serverWide)) {
+							return rs.getString(1);
+						}
+					}
+				}
+			}
+		}
+		return null;
+	}
+
+	// ---------- reading, for managing (also what is switched off) ----------
 
 	private Row managed(Connection con, ParleyPrincipal principal) throws SQLException {
 		if (principal == null) {
-			return null;
+			throw new IllegalArgumentException("No principal");
 		}
-		try (PreparedStatement ps = con.prepareStatement(
-				"SELECT e.id, e.kind, e.name, s.name FROM iam_entity e JOIN iam_status s ON s.id = e.status_id "
-						+ "WHERE e.domain_id = ? AND e.id = ? AND e.active_key IS NOT NULL")) {
-			ps.setString(1, domain.getId());
-			ps.setString(2, principal.getId().getValue());
-			try (ResultSet rs = ps.executeQuery()) {
-				return rs.next() ? new Row(rs.getString(1), rs.getString(2), rs.getString(3), ACTIVE.equals(rs.getString(4)))
-						: null;
-			}
+		Row row = Row.byId(con, principal.getId().getValue());
+		if (row == null) {
+			throw new IllegalArgumentException("There is no such user, group or domain in this registry: " + principal);
 		}
+		return row;
 	}
 
 	@Override
 	public Set<ParleyPrincipal> findDirectGroups(ParleyPrincipal principal) throws UserRegistryUnavailableException {
-		return db.read(con -> {
-			Row user = managed(con, principal);
-			if (user == null || user.isGroup()) {
+		return db().read(con -> {
+			Row row = managed(con, principal);
+			if (row.isDomain()) {
 				return new LinkedHashSet<ParleyPrincipal>();
 			}
-			return groupsOf(con, user.id, false);
+			return principalsOf(con, rows(con,
+					Row.MANAGED + "AND e.id IN (SELECT group_id FROM iam_membership WHERE user_id = ?) ORDER BY e.name_key", row.id));
 		});
 	}
 
 	@Override
 	public boolean isEnabled(ParleyPrincipal user) throws UserRegistryUnavailableException {
-		if (user != null && user.getKind() != UserRegistry.Kind.USER) {
-			return true; // a group has no on and off
+		if (user == null) {
+			return false;
 		}
-		return db.read(con -> {
-			Row row = managed(con, user);
-			return row != null && row.active;
+		if (user.getKind() != UserRegistry.Kind.USER) {
+			return true; // a group or a domain has no on and off
+		}
+		return db().read(con -> {
+			Row row = Row.byId(con, user.getId().getValue());
+			return row != null && row.isOn();
 		});
 	}
 
 	@Override
-	public List<ParleyPrincipal> findPrincipals(String prefix, Kind kind, int limit)
-			throws UserRegistryUnavailableException {
-		String like = (prefix == null ? "" : escape(Db.key(prefix))) + "%";
-		Kind wanted = kind == null ? Kind.ANY : kind;
-		return db.read(con -> {
-			String sql = "SELECT id, kind, name FROM iam_entity WHERE domain_id = ? AND active_key IS NOT NULL "
-					+ "AND name_key LIKE ? ESCAPE '!'"
-					+ (wanted == Kind.USER ? " AND kind = 'user'" : wanted == Kind.GROUP ? " AND kind = 'group'" : "")
-					+ " ORDER BY name_key";
-			List<Row> rows = new ArrayList<>();
-			try (PreparedStatement ps = con.prepareStatement(sql)) {
-				ps.setString(1, domain.getId());
-				ps.setString(2, like);
-				try (ResultSet rs = ps.executeQuery()) {
-					while (rs.next() && (limit <= 0 || rows.size() < limit)) {
-						rows.add(new Row(rs.getString(1), rs.getString(2), rs.getString(3), true));
-					}
+	public List<ParleyPrincipal> findPrincipals(String prefix, Kind kind, int limit) throws UserRegistryUnavailableException {
+		String wanted = prefix == null ? "" : prefix;
+		int at = wanted.indexOf('@');
+		String domainPrefix = at < 0 ? null : Db.key(wanted.substring(at + 1));
+		StringBuilder sql = new StringBuilder(Row.MANAGED);
+		if (kind == Kind.USER) {
+			sql.append("AND e.kind = 'user' ");
+		} else if (kind == Kind.GROUP) {
+			sql.append("AND e.kind = 'group' ");
+		} else if (kind == Kind.DOMAIN) {
+			sql.append("AND e.kind = 'domain' ");
+		}
+		String like;
+		if (at < 0) {
+			sql.append("AND e.name_key LIKE ? ESCAPE '!'");
+			like = escape(Db.key(wanted)) + "%";
+		} else {
+			// the part before the @ is a whole name, since a name is followed by its @domain
+			sql.append("AND e.kind <> 'domain' AND e.name_key = ?");
+			like = Db.key(wanted.substring(0, at));
+		}
+		return db().read(con -> {
+			List<Row> found = new ArrayList<>();
+			for (Row row : rows(con, sql.toString(), like)) {
+				if (domainPrefix == null || Db.key(row.domainName).startsWith(domainPrefix)) {
+					found.add(row);
 				}
 			}
+			Collections.sort(found, (a, b) -> Db.key(a.fullName()).compareTo(Db.key(b.fullName())));
 			List<ParleyPrincipal> ret = new ArrayList<>();
-			for (Row row : rows) {
+			for (Row row : found) {
+				if (limit > 0 && ret.size() >= limit) {
+					break;
+				}
 				ret.add(principalOf(con, row));
 			}
 			return ret;
@@ -538,14 +809,10 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 
 	@Override
 	public Set<ParleyPermission> findGrants(ParleyPrincipal holder) throws UserRegistryUnavailableException {
-		return db.read(con -> {
-			Set<ParleyPermission> ret = new LinkedHashSet<>();
+		return db().read(con -> {
 			Row row = managed(con, holder);
-			if (row == null) {
-				return ret;
-			}
-			try (PreparedStatement ps = con
-					.prepareStatement("SELECT permission FROM iam_grant WHERE entity_id = ? ORDER BY permission")) {
+			Set<ParleyPermission> ret = new LinkedHashSet<>();
+			try (PreparedStatement ps = con.prepareStatement("SELECT permission FROM iam_grant WHERE entity_id = ? ORDER BY permission")) {
 				ps.setString(1, row.id);
 				try (ResultSet rs = ps.executeQuery()) {
 					while (rs.next()) {
@@ -559,12 +826,6 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 
 	// ---------- changing ----------
 
-	// ---------- who may change the domain ----------
-
-	/**
-	 * True for an active user of this domain who holds {@code admin}, directly or through a group.
-	 * A group, a user that is switched off, one of another domain and null are refused.
-	 */
 	@Override
 	public boolean canModify(ParleyPrincipal principal) throws UserRegistryUnavailableException {
 		if (principal == null) {
@@ -573,248 +834,68 @@ public final class JdbcUserRegistry extends BaseObject implements UserRegistry {
 		if (UserRegistry.isSuperUser(principal)) {
 			return true;
 		}
-		Requester asker = Requester.withoutAddress("registry")
-				.loggedIn(AuthenticationResult.authenticated(principal, "registry"));
-		AuthorizationResult result = checkPermission(asker, new BasicParleyPermission(StandardPermissions.ADMIN, null), null);
-		if (result.getStatus() == AuthorizationResult.Status.UNAVAILABLE) {
-			throw new UserRegistryUnavailableException(result.getReason());
-		}
-		return result.getStatus() == AuthorizationResult.Status.ALLOWED;
+		return db().read(con -> isAdmin(con, activeById(con, principal.getId().getValue())));
 	}
 
-	/**
-	 * All the steps or none: a refusal (the principal can't change the domain) changes nothing and
-	 * returns false. A step that can't work throws IllegalArgumentException and changes nothing.
-	 * The passwords in the change set are not wiped here (the caller clears the change set).
-	 */
+	private boolean isAdmin(Connection con, Row user) throws SQLException {
+		return user != null && user.isUser()
+				&& heldPermissionThatCovers(con, user, new BasicParleyPermission(StandardPermissions.ADMIN, null)) != null;
+	}
+
+	/** May this principal make every step? An administrator may; anyone else only their own attributes and password */
+	private boolean allowed(ParleyPrincipal principal, PrincipalChanges changes) throws UserRegistryUnavailableException {
+		return db().read(con -> {
+			Row asker = activeById(con, principal.getId().getValue());
+			if (asker == null || !asker.isUser()) {
+				return false;
+			}
+			Boolean admin = null;
+			for (PrincipalChanges.Step step : changes.getSteps()) {
+				if (step.isOwnData(principal.getName()) && isMe(step.getName(), asker)) {
+					continue; // a user owns their own data (decisions 109 and 114)
+				}
+				if (admin == null) {
+					admin = isAdmin(con, asker);
+				}
+				if (!admin) {
+					return false;
+				}
+			}
+			return admin != null || !changes.isEmpty() || isAdmin(con, asker);
+		});
+	}
+
+	/** Does this name point at that user? Decided from the stored user, not from what the caller says about itself */
+	private boolean isMe(String name, Row asker) {
+		Names n = Names.parse(name);
+		if (n == null) {
+			return false;
+		}
+		String domain = n.domain != null ? n.domain : defaultDomain;
+		return domain != null && Db.key(n.local).equals(Db.key(asker.name)) && Db.key(domain).equals(Db.key(asker.domainName));
+	}
+
 	@Override
 	public boolean apply(ParleyPrincipal principal, PrincipalChanges changes) throws UserRegistryUnavailableException {
 		if (changes == null) {
 			throw new IllegalArgumentException("No changes");
 		}
-		if (!canModify(principal)) {
+		if (principal == null) {
 			return false;
 		}
-		applyAll(changes);
-		return true;
-	}
-
-	private void applyAll(PrincipalChanges changes) throws UserRegistryUnavailableException {
-		if (changes == null || changes.isEmpty()) {
-			return;
+		if (!UserRegistry.isSuperUser(principal) && !allowed(principal, changes)) {
+			return false;
 		}
-		DomainChanges mine = new DomainChanges();
-		try {
+		if (changes.isEmpty()) {
+			return true;
+		}
+		db().write(con -> {
 			for (PrincipalChanges.Step step : changes.getSteps()) {
-				switch (step.getAction()) {
-				case CREATE_USER:
-					checkNotReserved(step.getName());
-					mine.createUser(step.getName());
-					break;
-				case CREATE_GROUP:
-					checkNotReserved(step.getName());
-					mine.createGroup(step.getName());
-					break;
-				case DELETE:
-					mine.delete(step.getName());
-					break;
-				case SET_ATTRIBUTE:
-					mine.setAttribute(step.getName(), step.getAttribute(), step.getValue());
-					break;
-				case ADD_MEMBER:
-					mine.addMember(step.getName(), step.getMember());
-					break;
-				case REMOVE_MEMBER:
-					mine.removeMember(step.getName(), step.getMember());
-					break;
-				case SET_PASSWORD:
-					mine.setPassword(step.getName(), step.getPassword());
-					break;
-				case REMOVE_PASSWORD:
-					mine.removePassword(step.getName());
-					break;
-				case SET_ENABLED:
-					mine.setEnabled(step.getName(), step.isEnabled());
-					break;
-				case GRANT:
-					mine.grant(step.getName(), serverWide(step.getPermission()));
-					break;
-				case REVOKE:
-					mine.revoke(step.getName(), serverWide(step.getPermission()));
-					break;
-				default:
-					throw new IllegalArgumentException("Not a change this registry makes: " + step);
-				}
+				writer.run(con, step);
 			}
-			domain.apply(mine);
-		} finally {
-			mine.clear();
-		}
-	}
-
-	private static void checkNotReserved(String name) {
-		if (name != null && name.trim().equalsIgnoreCase(UserRegistry.SUPER_USER.getName())) {
-			throw new IllegalArgumentException("That name is reserved for the application: " + name);
-		}
-	}
-
-	private static String serverWide(ParleyPermission permission) {
-		if (permission == null || permission.getResourceId() != null) {
-			throw new IllegalArgumentException(
-					"This registry grants permissions for the whole server only: " + permission);
-		}
-		return permission.getName();
-	}
-
-	private ParleyPrincipal refreshed(String name) throws UserRegistryUnavailableException {
-		return db.read(con -> {
-			try (PreparedStatement ps = con.prepareStatement(
-					"SELECT id, kind, name FROM iam_entity WHERE domain_id = ? AND active_key = ?")) {
-				ps.setString(1, domain.getId());
-				ps.setString(2, Db.key(name));
-				try (ResultSet rs = ps.executeQuery()) {
-					return rs.next() ? principalOf(con, new Row(rs.getString(1), rs.getString(2), rs.getString(3), true))
-							: null;
-				}
-			}
+			return Boolean.TRUE;
 		});
-	}
-
-	protected ParleyPrincipal createUser(String name) throws UserRegistryUnavailableException {
-		applyAll(new PrincipalChanges().createUser(name));
-		return refreshed(name);
-	}
-
-	protected ParleyPrincipal createGroup(String name) throws UserRegistryUnavailableException {
-		applyAll(new PrincipalChanges().createGroup(name));
-		return refreshed(name);
-	}
-
-	/** The name of a principal that is there (not deleted), or null */
-	private String nameOf(ParleyPrincipal principal) throws UserRegistryUnavailableException {
-		Row row = db.read(con -> managed(con, principal));
-		return row == null ? null : row.name;
-	}
-
-	private String requireName(ParleyPrincipal principal) throws UserRegistryUnavailableException {
-		String name = nameOf(principal);
-		if (name == null) {
-			throw new IllegalArgumentException("There is no such user or group: " + principal);
-		}
-		return name;
-	}
-
-	protected boolean deletePrincipal(ParleyPrincipal principal) throws UserRegistryUnavailableException {
-		String name = nameOf(principal);
-		if (name == null) {
-			return false;
-		}
-		applyAll(new PrincipalChanges().delete(name));
 		return true;
-	}
-
-	protected ParleyPrincipal setAttribute(ParleyPrincipal principal, String name, String value)
-			throws UserRegistryUnavailableException {
-		String holder = requireName(principal);
-		applyAll(new PrincipalChanges().setAttribute(holder, name, value));
-		return refreshed(holder);
-	}
-
-	private boolean isMember(ParleyPrincipal group, ParleyPrincipal member) throws UserRegistryUnavailableException {
-		if (group == null || member == null) {
-			return false;
-		}
-		return db.read(con -> {
-			try (PreparedStatement ps = con
-					.prepareStatement("SELECT 1 FROM iam_membership WHERE group_id = ? AND user_id = ?")) {
-				ps.setString(1, group.getId().getValue());
-				ps.setString(2, member.getId().getValue());
-				try (ResultSet rs = ps.executeQuery()) {
-					return rs.next();
-				}
-			}
-		});
-	}
-
-	protected boolean addMember(ParleyPrincipal group, ParleyPrincipal member) throws UserRegistryUnavailableException {
-		String groupName = requireName(group);
-		String memberName = requireName(member);
-		if (isMember(group, member)) {
-			return false;
-		}
-		applyAll(new PrincipalChanges().addMember(groupName, memberName));
-		return true;
-	}
-
-	protected boolean removeMember(ParleyPrincipal group, ParleyPrincipal member) throws UserRegistryUnavailableException {
-		String groupName = requireName(group);
-		String memberName = requireName(member);
-		if (!isMember(group, member)) {
-			return false;
-		}
-		applyAll(new PrincipalChanges().removeMember(groupName, memberName));
-		return true;
-	}
-
-	protected void setPassword(ParleyPrincipal user, char[] password) throws UserRegistryUnavailableException {
-		String name = requireName(user);
-		applyAll(new PrincipalChanges().setPassword(name, password));
-		if (password != null) {
-			java.util.Arrays.fill(password, '\0');
-		}
-	}
-
-	protected boolean removePassword(ParleyPrincipal user) throws UserRegistryUnavailableException {
-		String name = requireName(user);
-		boolean had = db.read(con -> {
-			try (PreparedStatement ps = con.prepareStatement(
-					"SELECT 1 FROM iam_credential WHERE user_id = ? AND credential_type = ?")) {
-				ps.setString(1, user.getId().getValue());
-				ps.setString(2, JdbcDomain.SCRAM);
-				try (ResultSet rs = ps.executeQuery()) {
-					return rs.next();
-				}
-			}
-		});
-		applyAll(new PrincipalChanges().removePassword(name));
-		return had;
-	}
-
-	protected void setEnabled(ParleyPrincipal user, boolean enabled) throws UserRegistryUnavailableException {
-		applyAll(new PrincipalChanges().setEnabled(requireName(user), enabled));
-	}
-
-	protected boolean grant(ParleyPrincipal holder, ParleyPermission permission) throws UserRegistryUnavailableException {
-		String name = serverWide(permission);
-		String who = requireName(holder);
-		if (holds(holder, name)) {
-			return false;
-		}
-		applyAll(new PrincipalChanges().grant(who, permission));
-		return true;
-	}
-
-	protected boolean revoke(ParleyPrincipal holder, ParleyPermission permission) throws UserRegistryUnavailableException {
-		String name = serverWide(permission);
-		String who = requireName(holder);
-		if (!holds(holder, name)) {
-			return false;
-		}
-		applyAll(new PrincipalChanges().revoke(who, permission));
-		return true;
-	}
-
-	private boolean holds(ParleyPrincipal holder, String permission) throws UserRegistryUnavailableException {
-		return db.read(con -> {
-			try (PreparedStatement ps = con.prepareStatement(
-					"SELECT 1 FROM iam_grant WHERE entity_id = ? AND LOWER(permission) = ?")) {
-				ps.setString(1, holder.getId().getValue());
-				ps.setString(2, Db.key(permission));
-				try (ResultSet rs = ps.executeQuery()) {
-					return rs.next();
-				}
-			}
-		});
 	}
 
 	@Override

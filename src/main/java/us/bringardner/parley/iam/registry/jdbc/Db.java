@@ -32,8 +32,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
-import javax.sql.DataSource;
 
+import us.bringardner.parley.files.jdbcfile.pool.ConnectionPool;
 import us.bringardner.parley.iam.UserRegistryUnavailableException;
 import us.bringardner.parley.iam.domain.Status;
 
@@ -49,13 +49,13 @@ final class Db {
 		T run(Connection con) throws SQLException;
 	}
 
-	private final DataSource dataSource;
+	private final ConnectionPool pool;
 	private final Map<Integer, Status> statuses = new ConcurrentHashMap<>();
 
 	private final int scramIterations;
 
-	Db(DataSource dataSource, int scramIterations) {
-		this.dataSource = dataSource;
+	Db(ConnectionPool pool, int scramIterations) {
+		this.pool = pool;
 		this.scramIterations = scramIterations;
 	}
 
@@ -70,7 +70,7 @@ final class Db {
 	}
 
 	<T> T read(Work<T> work) throws UserRegistryUnavailableException {
-		try (Connection con = dataSource.getConnection()) {
+		try (Connection con = pool.getConnection()) {
 			return work.run(con);
 		} catch (SQLException e) {
 			throw new UserRegistryUnavailableException("The user registry database can't be used: " + e.getMessage(), e);
@@ -84,7 +84,7 @@ final class Db {
 	 * the same way; any other SQLException means the registry is unavailable.
 	 */
 	<T> T write(Work<T> work) throws UserRegistryUnavailableException {
-		try (Connection con = dataSource.getConnection()) {
+		try (Connection con = pool.getConnection()) {
 			boolean auto = con.getAutoCommit();
 			con.setAutoCommit(false);
 			try {
