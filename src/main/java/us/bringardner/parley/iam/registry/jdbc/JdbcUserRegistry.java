@@ -41,6 +41,8 @@ import java.util.Map;
 import java.util.Set;
 
 import us.bringardner.parley.core.BaseObject;
+import us.bringardner.parley.core.setting.SettingDescriptor;
+import us.bringardner.parley.core.setting.SettingType;
 import us.bringardner.parley.files.credentials.CredentialRequest;
 import us.bringardner.parley.files.credentials.Credentials;
 import us.bringardner.parley.files.jdbcfile.pool.ConnectionPool;
@@ -264,6 +266,123 @@ public class JdbcUserRegistry extends BaseObject implements UserRegistry {
 			writer = null;
 			throw e;
 		}
+	}
+
+	// ---- describing the registry, so an application can set it up ----
+
+	private static String full(String name) {
+		return DEFAULT_PROPERTY_PREFIX + "." + name;
+	}
+
+	/**
+	 * What this registry needs: the database ({@value #PROPERTY_URL}, {@value #PROPERTY_USER}, {@value #PROPERTY_PASSWORD}
+	 * and the pool), under the shared prefix {@value #DEFAULT_PROPERTY_PREFIX}.
+	 *
+	 * @since 2.0.1
+	 */
+	@Override
+	public List<SettingDescriptor> getSettingDescriptors() {
+		return List.of(
+				SettingDescriptor.builder(full(PROPERTY_URL), SettingType.TEXT).label("Database URL")
+						.description("The JDBC URL of the database that holds (or will hold) the users.").required(true).build(),
+				SettingDescriptor.builder(full(PROPERTY_USER), SettingType.TEXT).label("Database user")
+						.description("The user the registry connects as. Empty: none.").defaultValue("").build(),
+				SettingDescriptor.builder(full(PROPERTY_PASSWORD), SettingType.SECRET).label("Database password")
+						.description("The password, or a reference to where it is kept (such as @file:/path or @keychain:name).")
+						.defaultValue("").build(),
+				SettingDescriptor.builder(full(PROPERTY_POOL), SettingType.CHOICE).label("Connection pool")
+						.description("The connection pool to use.").allowed("parley", "hikari", "dbcp2")
+						.defaultValue("parley").advanced(true).build());
+	}
+
+	/**
+	 * Is the registry's schema in the database the settings name? Nothing is changed. An error is a database that can't be
+	 * reached.
+	 *
+	 * @since 2.0.1
+	 */
+	@Override
+	public boolean exists(Map<String, String> settings) throws IOException {
+		Boolean[] found = new Boolean[1];
+		withDatabase(settings, con -> {
+			try (ResultSet rs = con.getMetaData().getTables(null, null, null, null)) {
+				while (rs.next()) {
+					if ("iam_entity".equalsIgnoreCase(rs.getString("TABLE_NAME"))) {
+						found[0] = Boolean.TRUE;
+						return;
+					}
+				}
+			}
+			found[0] = Boolean.FALSE;
+		});
+		return found[0];
+	}
+
+	/**
+	 * Make the registry's tables in the database the settings name (no users, no domains). A database that has them is
+	 * left as it is.
+	 *
+	 * @since 2.0.1
+	 */
+	@Override
+	public void create(Map<String, String> settings) throws IOException {
+		if (exists(settings)) {
+			throw new IOException("The database already has a user registry");
+		}
+		withDatabase(settings, con -> {
+			try {
+				IamSchema.install(con, true);
+			} catch (IOException e) {
+				throw new SQLException("The registry's DDL can't be read: " + e.getMessage(), e);
+			}
+		});
+	}
+
+	private interface WithConnection {
+		void run(Connection con) throws SQLException;
+	}
+
+	/** Open the database the settings name, for the work, and close what was opened */
+	private static void withDatabase(Map<String, String> settings, WithConnection work) throws IOException {
+		String url = value(settings, PROPERTY_URL);
+		if (url == null) {
+			throw new IOException("No database: set " + full(PROPERTY_URL));
+		}
+		String user = value(settings, PROPERTY_USER);
+		String poolType = value(settings, PROPERTY_POOL);
+		String configured = value(settings, PROPERTY_PASSWORD);
+		String password = null;
+		if (configured != null) {
+			char[] pw = Credentials.secret(configured, new CredentialRequest("jdbc", PROPERTY_PASSWORD, null, user));
+			password = new String(pw);
+			Arrays.fill(pw, '\0');
+		}
+		ConnectionPool pool;
+		try {
+			pool = ConnectionPools.getConnectionPool(poolType, url, user, password);
+		} catch (SQLException e) {
+			throw new UserRegistryUnavailableException("Can't open the database " + url + ": " + e.getMessage(), e);
+		}
+		try {
+			if (!pool.awaitStart(DEFAULT_POOL_START_MS)) {
+				throw new UserRegistryUnavailableException("The connection pool did not start in " + DEFAULT_POOL_START_MS + " ms", null);
+			}
+			try (Connection con = pool.getConnection()) {
+				work.run(con);
+			}
+		} catch (SQLException e) {
+			throw new UserRegistryUnavailableException("Can't use the database " + url + ": " + e.getMessage(), e);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new UserRegistryUnavailableException("Interrupted while the connection pool was starting", e);
+		} finally {
+			ConnectionPools.removeConnectionPool(poolType, url, user, password);
+		}
+	}
+
+	private static String value(Map<String, String> settings, String name) {
+		String v = settings == null ? null : settings.get(full(name));
+		return v == null || v.trim().isEmpty() ? null : v.trim();
 	}
 
 	/** @return the domain a name with no {@code @domain} part belongs to, or null when there is none */
